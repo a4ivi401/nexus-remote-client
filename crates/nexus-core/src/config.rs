@@ -1,0 +1,113 @@
+//! Persistent settings and the address book.
+
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct Config {
+    pub device_name: String,
+    pub p2p_port: u16,
+    /// Allow incoming connections (this machine acts as host).
+    pub accept_incoming: bool,
+    /// Rendezvous server `host[:port]`; empty = LAN only.
+    pub server: String,
+    /// Pinned server key (hex). Empty = trust on first use, then saved here.
+    pub server_key: String,
+    /// Registration token for private servers.
+    pub server_token: String,
+    pub address_book: Vec<BookEntry>,
+}
+
+impl Config {
+    /// Rendezvous settings, if a server is configured.
+    pub fn rdv(&self) -> Option<crate::rendezvous::RdvConfig> {
+        let server = self.server.trim();
+        if server.is_empty() {
+            return None;
+        }
+        Some(crate::rendezvous::RdvConfig {
+            server: server.to_string(),
+            server_fp: nexus_proto::identity::Fingerprint::from_hex(&self.server_key),
+            token: Some(self.server_token.trim().to_string()).filter(|t| !t.is_empty()),
+            caps: nexus_proto::rdv::Caps {
+                host: self.accept_incoming,
+                wol_relay: self.accept_incoming,
+            },
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct BookEntry {
+    pub name: String,
+    #[serde(default)]
+    pub addr: Option<SocketAddr>,
+    /// Hex fingerprint learned after a successful authenticated session.
+    /// Subsequent connections pin it.
+    pub fingerprint: String,
+    /// Server-assigned ID, for connecting from outside the LAN.
+    #[serde(default)]
+    pub device_id: Option<u32>,
+    /// For Wake-on-LAN.
+    pub macs: Vec<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            device_name: hostname::get()
+                .ok()
+                .and_then(|h| h.into_string().ok())
+                .unwrap_or_else(|| "nexus".into()),
+            p2p_port: nexus_proto::DEFAULT_P2P_PORT,
+            accept_incoming: true,
+            server: String::new(),
+            server_key: String::new(),
+            server_token: String::new(),
+            address_book: Vec::new(),
+        }
+    }
+}
+
+/// Data directory. `NEXUS_HOME` overrides it (multiple instances, tests).
+pub fn data_dir() -> PathBuf {
+    if let Some(p) = std::env::var_os("NEXUS_HOME") {
+        return PathBuf::from(p);
+    }
+    directories::ProjectDirs::from("org", "Nexus", "NexusRemote")
+        .map(|d| d.config_dir().to_path_buf())
+        .unwrap_or_else(|| PathBuf::from(".nexus"))
+}
+
+impl Config {
+    pub fn load(dir: &Path) -> Self {
+        std::fs::read_to_string(dir.join("config.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, dir: &Path) -> Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let tmp = dir.join("config.json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        std::fs::rename(tmp, dir.join("config.json"))?;
+        Ok(())
+    }
+
+    /// Insert or update an entry, keyed by fingerprint.
+    pub fn remember(&mut self, entry: BookEntry) {
+        if let Some(e) = self
+            .address_book
+            .iter_mut()
+            .find(|e| e.fingerprint == entry.fingerprint)
+        {
+            *e = entry;
+        } else {
+            self.address_book.push(entry);
+        }
+    }
+}

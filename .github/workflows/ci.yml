@@ -1,0 +1,50 @@
+name: CI
+on:
+  push:
+    branches: [master, "rewrite/**"]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            artifact: nexus-macos-arm64
+            bin: nexus
+          - os: windows-latest
+            artifact: nexus-windows-x64
+            bin: nexus.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      # The protocol crate is a sibling path dependency (../nexus-protocol).
+      - uses: actions/checkout@v4
+        with:
+          path: nexus-remote-client
+      - uses: actions/checkout@v4
+        with:
+          repository: a4ivi401/nexus-protocol
+          path: nexus-protocol
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: nexus-remote-client
+      - name: Lint
+        working-directory: nexus-remote-client
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test
+        working-directory: nexus-remote-client
+        run: cargo test --workspace
+      - name: Build release
+        working-directory: nexus-remote-client
+        run: cargo build --release -p nexus
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: nexus-remote-client/target/release/${{ matrix.bin }}

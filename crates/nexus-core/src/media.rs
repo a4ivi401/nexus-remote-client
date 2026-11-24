@@ -1,0 +1,179 @@
+//! Host-side media: capture → encode thread, and the input injection thread.
+
+use anyhow::Result;
+use nexus_capture::{Capturer, DisplayInfo};
+use nexus_codec::{EncodedFrame, EncoderSettings, VideoEncoder};
+use nexus_input::{Injector, Rect};
+use nexus_proto::p2p::Input;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+
+pub type DisplaysFn = dyn Fn() -> Result<Vec<DisplayInfo>> + Send + Sync;
+pub type CapturerFn = dyn Fn(u8) -> Result<Box<dyn Capturer>> + Send + Sync;
+pub type InjectorFn = dyn Fn() -> Result<Box<dyn Injector>> + Send + Sync;
+
+/// Pluggable host media backends (real OS backends or test doubles).
+#[derive(Clone)]
+pub struct MediaFactory {
+    pub displays: Arc<DisplaysFn>,
+    pub capturer: Arc<CapturerFn>,
+    pub injector: Arc<InjectorFn>,
+    pub encoder: EncoderSettings,
+}
+
+impl MediaFactory {
+    pub fn os() -> Self {
+        Self {
+            displays: Arc::new(nexus_capture::displays),
+            capturer: Arc::new(nexus_capture::open),
+            injector: Arc::new(|| {
+                Ok(Box::new(nexus_input::OsInjector::new()?) as Box<dyn Injector>)
+            }),
+            encoder: EncoderSettings::default(),
+        }
+    }
+}
+
+pub struct TaggedFrame {
+    pub monitor: u8,
+    pub frame: EncodedFrame,
+    pub pts_us: u64,
+}
+
+/// A running capture+encode thread. Stops when dropped.
+pub struct Pipeline {
+    stop: Arc<AtomicBool>,
+}
+
+impl Pipeline {
+    pub fn start(
+        factory: &MediaFactory,
+        monitor: u8,
+        keyframe: Arc<AtomicBool>,
+        tx: mpsc::Sender<TaggedFrame>,
+        epoch: Instant,
+    ) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (s, f) = (stop.clone(), factory.clone());
+        std::thread::Builder::new()
+            .name(format!("capture-{monitor}"))
+            .spawn(move || {
+                if let Err(e) = run(&f, monitor, &s, &keyframe, &tx, epoch) {
+                    tracing::error!("capture pipeline stopped: {e:#}");
+                }
+            })
+            .expect("spawning capture thread");
+        Self { stop }
+    }
+}
+
+impl Drop for Pipeline {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+fn run(
+    f: &MediaFactory,
+    monitor: u8,
+    stop: &AtomicBool,
+    keyframe: &AtomicBool,
+    tx: &mpsc::Sender<TaggedFrame>,
+    epoch: Instant,
+) -> Result<()> {
+    let mut cap = (f.capturer)(monitor)?;
+    let mut enc = VideoEncoder::new(f.encoder);
+    let interval = Duration::from_secs(1) / f.encoder.fps.max(1);
+    let mut last = None;
+    let mut force = true;
+    let mut next_at = Instant::now();
+
+    while !stop.load(Ordering::Relaxed) {
+        let changed = match cap.next_frame(Duration::from_millis(100))? {
+            Some(fr) => {
+                last = Some(fr);
+                true
+            }
+            None => false,
+        };
+        if keyframe.swap(false, Ordering::Relaxed) {
+            force = true;
+        }
+        if !changed && !force {
+            continue;
+        }
+        let Some(fr) = &last else { continue };
+
+        // Pace to the target frame rate; newer captures replace older ones.
+        let now = Instant::now();
+        if now < next_at {
+            std::thread::sleep(next_at - now);
+        }
+        next_at = Instant::now() + interval;
+
+        let pts_us = epoch.elapsed().as_micros() as u64;
+        if let Some(frame) = enc.encode(&fr.rgba, fr.width, fr.height, force)? {
+            force = false;
+            match tx.try_send(TaggedFrame {
+                monitor,
+                frame,
+                pts_us,
+            }) {
+                Ok(()) => {}
+                // Network can't keep up: drop, and restart with a keyframe on
+                // a fresh stream so the viewer never waits on stale data.
+                Err(mpsc::error::TrySendError::Full(_)) => force = true,
+                Err(mpsc::error::TrySendError::Closed(_)) => break,
+            }
+        }
+    }
+    Ok(())
+}
+
+pub enum InjectCmd {
+    Event(Input),
+    SetTarget(Rect),
+}
+
+/// Spawn the injector thread. If injection is unavailable (e.g. missing
+/// Accessibility permission) the error is logged and events are discarded.
+pub fn spawn_injector(factory: &MediaFactory, target: Rect) -> std::sync::mpsc::Sender<InjectCmd> {
+    let (tx, rx) = std::sync::mpsc::channel::<InjectCmd>();
+    let f = factory.injector.clone();
+    std::thread::Builder::new()
+        .name("injector".into())
+        .spawn(move || {
+            let mut inj = match f() {
+                Ok(i) => i,
+                Err(e) => {
+                    tracing::error!("input injection unavailable: {e:#}");
+                    return;
+                }
+            };
+            let mut target = target;
+            while let Ok(cmd) = rx.recv() {
+                match cmd {
+                    InjectCmd::SetTarget(r) => target = r,
+                    InjectCmd::Event(ev) => {
+                        if let Err(e) = inj.apply(&ev, target) {
+                            tracing::warn!("injecting {ev:?}: {e:#}");
+                        }
+                    }
+                }
+            }
+            let _ = inj.apply(&Input::ReleaseAll, target);
+        })
+        .expect("spawning injector thread");
+    tx
+}
+
+pub fn rect_of(d: &DisplayInfo) -> Rect {
+    Rect {
+        x: d.x,
+        y: d.y,
+        width: d.width,
+        height: d.height,
+    }
+}

@@ -1,6 +1,7 @@
-//! Host side: accept, authenticate, ask for consent, then stream the screen
-//! and apply input.
+//! Host side: accept, authenticate, decide (consent / trusted device /
+//! unattended password), then stream the screen and apply input.
 
+use crate::audit::{AuditEvent, AuditLog};
 use crate::lockout::Lockout;
 use crate::media::{InjectCmd, MediaFactory, Pipeline, TaggedFrame, rect_of, spawn_injector};
 use crate::node::Node;
@@ -12,11 +13,13 @@ use nexus_proto::frame::{
 };
 use nexus_proto::identity::Fingerprint;
 use nexus_proto::p2p::*;
+use nexus_proto::password::{HostPassword, PasswordRecord};
 use quinn::{Connection, RecvStream, SendStream};
+use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Notify, mpsc, oneshot};
 use zeroize::Zeroizing;
 
@@ -30,15 +33,56 @@ pub struct PeerSummary {
     pub addr: SocketAddr,
 }
 
-/// The host user must decide; drop it to reject.
+/// A viewer key the host user chose to trust.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TrustedDevice {
+    /// Hex fingerprint.
+    pub fingerprint: String,
+    pub name: String,
+    /// Unix seconds.
+    pub added: u64,
+    /// Still ask the local user before each session (default: yes).
+    pub ask_consent: bool,
+    /// Require the unattended password in addition to the key (2FA).
+    pub require_password: bool,
+    pub permissions: Permissions,
+}
+
+/// Host security settings. Owned by the host at runtime; the app persists
+/// them (password record in the key store, the rest in config).
+#[derive(Default)]
+pub struct HostSecurity {
+    pub password: Option<PasswordRecord>,
+    /// Accept password logins without asking anyone.
+    pub unattended: bool,
+    pub unattended_permissions: Permissions,
+    pub trusted: Vec<TrustedDevice>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Via {
+    Code,
+    Password,
+    TrustedKey,
+}
+
+/// The host user must decide; dropping it rejects.
 pub struct ConsentRequest {
     pub peer: PeerSummary,
-    reply: oneshot::Sender<Option<Permissions>>,
+    pub via: Via,
+    /// Already trusted (so "remember this device" is moot).
+    pub trusted: bool,
+    reply: oneshot::Sender<Option<(Permissions, bool)>>,
 }
 
 impl ConsentRequest {
     pub fn allow(self, permissions: Permissions) {
-        let _ = self.reply.send(Some(permissions));
+        let _ = self.reply.send(Some((permissions, false)));
+    }
+    /// Allow and remember the device: next time no code is needed (the host
+    /// is still asked, until the user turns that off for this device).
+    pub fn allow_and_trust(self, permissions: Permissions) {
+        let _ = self.reply.send(Some((permissions, true)));
     }
     pub fn deny(self) {
         let _ = self.reply.send(None);
@@ -50,6 +94,7 @@ pub enum HostEvent {
     SessionStarted {
         peer: PeerSummary,
         permissions: Permissions,
+        via: Via,
     },
     SessionEnded {
         peer: PeerSummary,
@@ -59,16 +104,30 @@ pub enum HostEvent {
         addr: SocketAddr,
         locked_for: Option<Duration>,
     },
+    /// The trusted-device list changed (persist it).
+    TrustedChanged,
 }
 
 /// Policy for incoming sessions.
 #[derive(Clone)]
 pub struct HostPolicy {
     pub name: String,
-    /// Ask the local user before every session. If false, the session gets
-    /// `auto_permissions` (only for tests / future unattended mode).
+    /// Ask the local user before sessions opened with a one-time code. If
+    /// false they get `auto_permissions` (tests, headless `--yes`).
     pub require_consent: bool,
     pub auto_permissions: Permissions,
+    pub audit: Option<Arc<AuditLog>>,
+}
+
+impl HostPolicy {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            require_consent: true,
+            auto_permissions: Permissions::default(),
+            audit: None,
+        }
+    }
 }
 
 struct Shared {
@@ -76,6 +135,7 @@ struct Shared {
     policy: HostPolicy,
     media: MediaFactory,
     code: Mutex<Zeroizing<String>>,
+    security: RwLock<HostSecurity>,
     enabled: AtomicBool,
     busy: AtomicBool,
     lockout: Mutex<Lockout>,
@@ -83,8 +143,29 @@ struct Shared {
     events: mpsc::UnboundedSender<HostEvent>,
 }
 
+impl Shared {
+    fn audit(&self, ev: AuditEvent, peer: &PeerSummary, detail: &str) {
+        if let Some(a) = &self.policy.audit {
+            a.record(
+                ev,
+                &peer.name,
+                &peer.fingerprint.to_hex(),
+                &peer.addr.to_string(),
+                detail,
+            );
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct HostHandle(Arc<Shared>);
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 impl HostHandle {
     /// Current one-time code, canonical form (display with
@@ -109,6 +190,99 @@ impl HostHandle {
     pub fn set_code_for_tests(&self, code: &str) {
         *self.0.code.lock().unwrap() = Zeroizing::new(code.to_string());
     }
+
+    /// Set (or clear) the unattended-access password. Returns the record to
+    /// persist in the key store.
+    pub fn set_password(&self, password: Option<&str>) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        let rec = match password {
+            Some(p) => {
+                anyhow::ensure!(
+                    p.chars().count() >= nexus_proto::password::MIN_PASSWORD_LEN,
+                    "the password must have at least {} characters",
+                    nexus_proto::password::MIN_PASSWORD_LEN
+                );
+                Some(PasswordRecord::create(p.as_bytes()).map_err(|e| anyhow!("{e}"))?)
+            }
+            None => None,
+        };
+        let bytes = rec.as_ref().map(|r| r.to_bytes());
+        self.0.security.write().unwrap().password = rec;
+        if let Some(a) = &self.0.policy.audit {
+            a.record(
+                AuditEvent::PasswordChanged,
+                "local user",
+                "",
+                "",
+                if bytes.is_some() { "set" } else { "removed" },
+            );
+        }
+        Ok(bytes)
+    }
+
+    /// Load a persisted password record.
+    pub fn load_password_record(&self, bytes: &[u8]) -> Result<()> {
+        let r =
+            PasswordRecord::from_bytes(bytes).ok_or_else(|| anyhow!("corrupt password record"))?;
+        self.0.security.write().unwrap().password = Some(r);
+        Ok(())
+    }
+
+    pub fn has_password(&self) -> bool {
+        self.0.security.read().unwrap().password.is_some()
+    }
+
+    pub fn set_unattended(&self, on: bool, permissions: Permissions) {
+        let mut s = self.0.security.write().unwrap();
+        s.unattended = on;
+        s.unattended_permissions = permissions;
+    }
+
+    pub fn unattended(&self) -> (bool, Permissions) {
+        let s = self.0.security.read().unwrap();
+        (s.unattended, s.unattended_permissions)
+    }
+
+    pub fn trusted(&self) -> Vec<TrustedDevice> {
+        self.0.security.read().unwrap().trusted.clone()
+    }
+
+    pub fn set_trusted(&self, list: Vec<TrustedDevice>) {
+        self.0.security.write().unwrap().trusted = list;
+    }
+
+    /// Update one trusted device's flags.
+    pub fn update_trusted(&self, d: TrustedDevice) {
+        let mut s = self.0.security.write().unwrap();
+        if let Some(e) = s
+            .trusted
+            .iter_mut()
+            .find(|e| e.fingerprint == d.fingerprint)
+        {
+            *e = d;
+        }
+    }
+
+    pub fn untrust(&self, fingerprint_hex: &str) {
+        let removed = {
+            let mut s = self.0.security.write().unwrap();
+            let before = s.trusted.len();
+            s.trusted.retain(|d| d.fingerprint != fingerprint_hex);
+            before != s.trusted.len()
+        };
+        if removed && let Some(a) = &self.0.policy.audit {
+            a.record(
+                AuditEvent::DeviceRemoved,
+                "",
+                fingerprint_hex,
+                "",
+                "removed by local user",
+            );
+        }
+    }
+
+    pub fn audit(&self) -> Option<Arc<AuditLog>> {
+        self.0.policy.audit.clone()
+    }
 }
 
 pub fn start_host(
@@ -123,6 +297,7 @@ pub fn start_host(
         policy,
         media,
         code: Mutex::new(nexus_proto::code::generate()),
+        security: RwLock::default(),
         enabled: AtomicBool::new(enabled),
         busy: AtomicBool::new(false),
         lockout: Mutex::default(),
@@ -217,9 +392,11 @@ async fn handle(s: Arc<Shared>, conn: Connection) -> Result<()> {
         fingerprint: viewer_key.fingerprint(),
         addr,
     };
+    let fp_hex = peer.fingerprint.to_hex();
 
     let locked = s.lockout.lock().unwrap().check(Instant::now());
     if let Some(left) = locked {
+        s.audit(AuditEvent::Locked, &peer, "attempt while locked out");
         return deny(
             &mut tx,
             &conn,
@@ -230,16 +407,26 @@ async fn handle(s: Arc<Shared>, conn: Connection) -> Result<()> {
         .await;
     }
 
+    let cb = ChannelBinding {
+        exporter: tls::exporter(&conn)?,
+        host_fp: s.node.identity.fingerprint(),
+        viewer_fp: viewer_key.fingerprint(),
+    };
+    let trusted_entry = || {
+        s.security
+            .read()
+            .unwrap()
+            .trusted
+            .iter()
+            .find(|d| d.fingerprint == fp_hex)
+            .cloned()
+    };
+
     // ---- authentication ----
-    match method {
+    let verified: Result<()> = match method {
         AuthMethod::OneTimeCode => {
-            let cb = ChannelBinding {
-                exporter: tls::exporter(&conn)?,
-                host_fp: s.node.identity.fingerprint(),
-                viewer_fp: viewer_key.fingerprint(),
-            };
             let code = s.code.lock().unwrap().clone();
-            let verified = async {
+            async {
                 let (state, msg_b, confirm) = HostAuth::respond(code.as_bytes(), cb, &msg_a)?;
                 send(
                     &mut tx,
@@ -255,42 +442,127 @@ async fn handle(s: Arc<Shared>, conn: Connection) -> Result<()> {
                     bail!("expected AuthConfirm");
                 };
                 state.verify(&confirm)?;
-                anyhow::Ok(())
+                Ok(())
             }
-            .await;
-            if let Err(e) = verified {
-                let locked_for = s.lockout.lock().unwrap().fail(Instant::now());
-                let _ = s.events.send(HostEvent::AuthFailed { addr, locked_for });
-                tracing::warn!("authentication from {addr} failed: {e:#}");
+            .await
+        }
+        AuthMethod::Password => {
+            let started = {
+                let sec = s.security.read().unwrap();
+                match &sec.password {
+                    Some(rec)
+                        if sec.unattended
+                            || trusted_entry().is_some_and(|d| d.require_password) =>
+                    {
+                        Some(HostPassword::respond(rec, &cb, &msg_a))
+                    }
+                    _ => None,
+                }
+            };
+            let Some(started) = started else {
+                s.audit(AuditEvent::Denied, &peer, "password login is disabled");
+                return deny(&mut tx, &conn, DenyReason::MethodDisabled).await;
+            };
+            async {
+                let (state, ke2) = started?;
+                send(&mut tx, &Control::AuthPasswordChallenge { msg: ke2 }).await?;
+                let Control::AuthPasswordFinish { msg } =
+                    tokio::time::timeout(HANDSHAKE_TIMEOUT, recv(&mut rx)).await??
+                else {
+                    bail!("expected AuthPasswordFinish");
+                };
+                state.verify(&msg)?;
+                Ok(())
+            }
+            .await
+        }
+        AuthMethod::TrustedKey => match trusted_entry() {
+            // TLS already proved possession of this key.
+            Some(d) if !d.require_password => Ok(()),
+            Some(_) => return deny(&mut tx, &conn, DenyReason::MethodDisabled).await,
+            None => {
+                s.audit(AuditEvent::Denied, &peer, "untrusted key without code");
                 return deny(&mut tx, &conn, DenyReason::BadCredentials).await;
             }
-            s.lockout.lock().unwrap().succeed();
+        },
+    };
+    if let Err(e) = verified {
+        let locked_for = s.lockout.lock().unwrap().fail(Instant::now());
+        let _ = s.events.send(HostEvent::AuthFailed { addr, locked_for });
+        let what = if method == AuthMethod::Password {
+            "wrong password"
+        } else {
+            "wrong code"
+        };
+        s.audit(AuditEvent::AuthFailed, &peer, what);
+        if let Some(d) = locked_for {
+            s.audit(
+                AuditEvent::Locked,
+                &peer,
+                &format!("locked for {} s", d.as_secs()),
+            );
+        }
+        tracing::warn!("authentication from {addr} failed: {e:#}");
+        return deny(&mut tx, &conn, DenyReason::BadCredentials).await;
+    }
+    if method != AuthMethod::TrustedKey {
+        s.lockout.lock().unwrap().succeed();
+    }
+    let via = match method {
+        AuthMethod::OneTimeCode => {
             // One-time means one time.
             *s.code.lock().unwrap() = nexus_proto::code::generate();
+            Via::Code
         }
-        AuthMethod::Password | AuthMethod::TrustedKey => {
-            return deny(&mut tx, &conn, DenyReason::MethodDisabled).await;
-        }
-    }
+        AuthMethod::Password => Via::Password,
+        AuthMethod::TrustedKey => Via::TrustedKey,
+    };
 
-    // ---- consent ----
+    // ---- decision ----
     if s.busy.swap(true, Ordering::AcqRel) {
         return deny(&mut tx, &conn, DenyReason::Busy).await;
     }
     let _busy = scopeguard(&s.busy);
 
-    let permissions = if s.policy.require_consent {
+    let trusted = trusted_entry();
+    // (ask?, permissions if not asking)
+    let (ask, auto) = match (via, &trusted) {
+        (Via::Code, _) => (s.policy.require_consent, s.policy.auto_permissions),
+        (_, Some(d)) => (d.ask_consent, d.permissions),
+        (Via::Password, None) => (false, s.security.read().unwrap().unattended_permissions),
+        (Via::TrustedKey, None) => unreachable!("checked above"),
+    };
+    let permissions = if ask {
         let (reply, wait) = oneshot::channel();
         let _ = s.events.send(HostEvent::Consent(ConsentRequest {
             peer: peer.clone(),
+            via,
+            trusted: trusted.is_some(),
             reply,
         }));
         match tokio::time::timeout(CONSENT_TIMEOUT, wait).await {
-            Ok(Ok(Some(p))) => p,
-            _ => return deny(&mut tx, &conn, DenyReason::RejectedByUser).await,
+            Ok(Ok(Some((p, trust)))) => {
+                if trust && trusted.is_none() {
+                    s.security.write().unwrap().trusted.push(TrustedDevice {
+                        fingerprint: fp_hex.clone(),
+                        name: peer.name.clone(),
+                        added: now_secs(),
+                        ask_consent: true,
+                        require_password: false,
+                        permissions: p,
+                    });
+                    s.audit(AuditEvent::DeviceTrusted, &peer, "remembered by local user");
+                    let _ = s.events.send(HostEvent::TrustedChanged);
+                }
+                p
+            }
+            _ => {
+                s.audit(AuditEvent::Denied, &peer, "rejected by local user");
+                return deny(&mut tx, &conn, DenyReason::RejectedByUser).await;
+            }
         }
     } else {
-        s.policy.auto_permissions
+        auto
     };
 
     let monitors: Vec<MonitorInfo> = (s.media.displays)()
@@ -321,15 +593,30 @@ async fn handle(s: Arc<Shared>, conn: Connection) -> Result<()> {
     let _ = s.events.send(HostEvent::SessionStarted {
         peer: peer.clone(),
         permissions,
+        via,
     });
-    tracing::info!("session started with {} ({})", peer.name, peer.fingerprint);
+    let via_s = match via {
+        Via::Code => "one-time code",
+        Via::Password => "password",
+        Via::TrustedKey => "trusted device",
+    };
+    s.audit(
+        AuditEvent::SessionStarted,
+        &peer,
+        &format!("via {via_s}, control={}", permissions.control),
+    );
+    tracing::info!(
+        "session started with {} ({}) via {via_s}",
+        peer.name,
+        peer.fingerprint
+    );
 
-    let reason = run_session(&s, &conn, tx, rx, permissions).await;
-    let reason = match reason {
+    let reason = match run_session(&s, &conn, tx, rx, permissions).await {
         Ok(r) => r,
         Err(e) => format!("{e:#}"),
     };
     conn.close(0u32.into(), b"bye");
+    s.audit(AuditEvent::SessionEnded, &peer, &reason);
     let _ = s.events.send(HostEvent::SessionEnded { peer, reason });
     Ok(())
 }

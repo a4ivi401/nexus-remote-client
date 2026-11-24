@@ -18,6 +18,12 @@ pub struct Config {
     pub server_key: String,
     /// Registration token for private servers.
     pub server_token: String,
+    /// Unattended access with the password (record lives in the key store).
+    pub unattended: bool,
+    /// Unattended sessions may control mouse/keyboard (else view only).
+    pub unattended_control: bool,
+    /// Viewer devices this host trusts.
+    pub trusted: Vec<crate::host::TrustedDevice>,
     pub address_book: Vec<BookEntry>,
 }
 
@@ -67,6 +73,9 @@ impl Default for Config {
             server: String::new(),
             server_key: String::new(),
             server_token: String::new(),
+            unattended: false,
+            unattended_control: true,
+            trusted: Vec::new(),
             address_book: Vec::new(),
         }
     }
@@ -109,5 +118,57 @@ impl Config {
         } else {
             self.address_book.push(entry);
         }
+    }
+}
+
+/// Name of the OPAQUE password record in the key store.
+pub const PASSWORD_SECRET: &str = "password.opaque";
+
+impl Config {
+    pub fn unattended_permissions(&self) -> nexus_proto::p2p::Permissions {
+        use nexus_proto::p2p::Permissions;
+        if self.unattended_control {
+            Permissions {
+                view: true,
+                control: true,
+                ..Default::default()
+            }
+        } else {
+            Permissions::VIEW_ONLY
+        }
+    }
+}
+
+/// Everything a host needs at startup: key store, audit log, policy and
+/// security state restored from disk.
+pub struct HostProfile {
+    pub keystore: crate::keystore::KeyStore,
+    pub audit: std::sync::Arc<crate::audit::AuditLog>,
+}
+
+impl HostProfile {
+    pub fn open(dir: &Path) -> Self {
+        Self {
+            keystore: crate::keystore::KeyStore::open(dir),
+            audit: std::sync::Arc::new(crate::audit::AuditLog::open(Some(dir.join("audit.log")))),
+        }
+    }
+
+    /// Apply persisted security settings to a freshly started host.
+    pub fn restore(&self, cfg: &Config, host: &crate::host::HostHandle) {
+        match self.keystore.get(PASSWORD_SECRET) {
+            Ok(Some(rec)) => {
+                if let Err(e) = host.load_password_record(&rec) {
+                    tracing::error!("ignoring unattended password: {e:#}");
+                }
+            }
+            Ok(None) => {}
+            Err(e) => tracing::error!("key store: {e:#}"),
+        }
+        host.set_unattended(
+            cfg.unattended && host.has_password(),
+            cfg.unattended_permissions(),
+        );
+        host.set_trusted(cfg.trusted.clone());
     }
 }

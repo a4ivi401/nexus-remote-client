@@ -2,7 +2,7 @@
 
 A free, open-source remote desktop in the spirit of AnyDesk, built to be self-hosted. Written in Rust.
 
-> **Status: v0.3 rewrite, milestone M2.**
+> **Status: v0.3 rewrite, milestone M3.**
 > - **LAN:** direct connections, no internet and no server needed.
 > - **Internet:** connect by 9-digit ID through your own [nexus-remote-server](https://github.com/a4ivi401/nexus-remote-server). Peers try a direct path with NAT hole punching first and fall back to the end-to-end-encrypted relay.
 
@@ -19,6 +19,10 @@ A free, open-source remote desktop in the spirit of AnyDesk, built to be self-ho
   - The host user must click **Allow** for every session, and can grant view-only access.
   - While someone is connected, a red "is connected to this computer" banner stays on top with a **Disconnect** button.
   - Hosts already saved in the address book are **pinned** by key.
+  - **Unattended access:** set a permanent password (`nexus password` or *Security* in the app). It is checked with **OPAQUE** bound to the TLS session; the host stores only a cryptographic record, never the password. Minimum 10 characters, with the same lockout as codes.
+  - **Trusted devices:** tick *Remember this device* when allowing a connection, and that device can connect without a code. Per device you choose: ask me first, allow control, and also require the password (two-factor: key + password). Remove a device at any time.
+  - **Keys in the OS key store:** the device key and the password record live in the macOS Keychain or Windows Credential Manager, not in plain files (`NEXUS_KEYSTORE=file` forces owner-only files, e.g. for unsigned dev builds).
+  - **Activity log:** failed logins, lockouts, sessions and trust changes are recorded locally (`nexus log`, or *Security → Recent activity*).
 
 Protocol specification: [nexus-protocol/PROTOCOL.md](https://github.com/a4ivi401/nexus-protocol/blob/master/PROTOCOL.md).
 
@@ -27,6 +31,10 @@ Protocol specification: [nexus-protocol/PROTOCOL.md](https://github.com/a4ivi401
 ```bash
 nexus                 # desktop app
 nexus server example.com [--key <hex>] [--token <t>]   # use a rendezvous server
+nexus password [--clear]   # set/remove the unattended-access password (prompts)
+nexus unattended on|off [--view-only]   # allow password logins without asking
+nexus trusted [--remove <fingerprint>]   # list/remove trusted devices
+nexus log [N]              # recent connection activity
 nexus host            # headless host: prints ID/address + one-time code, asks y/N per connection
 nexus id              # this device's key fingerprint and addresses
 nexus wake <MAC>      # send Wake-on-LAN into the local network
@@ -57,6 +65,7 @@ git clone https://github.com/a4ivi401/nexus-protocol ../nexus-protocol
 cargo build --release -p nexus
 cargo test --workspace
 cargo run --release -p nexus-core --example loopback   # real-screen smoke test
+cargo run --release -p nexus-core --example keychain   # OS key store round trip
 ```
 
 Running two instances on one machine: `NEXUS_HOME=/tmp/nexus2 cargo run -p nexus`. The second instance picks a free port automatically.
@@ -73,7 +82,6 @@ app/                   `nexus` binary: egui UI + CLI
 
 ## Roadmap
 
-- M3: unattended access with an OPAQUE password, trusted devices, keys in the OS keychain, audit log
 - M4: Wake-on-LAN through another host in the target's network
 - M5: clipboard, adaptive bitrate, hardware codecs, Windows service (UAC / login screen), signed installers
 

@@ -5,9 +5,10 @@ mod ui;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use nexus_core::config::{self, Config};
+use nexus_core::config::{self, Config, HostProfile, PASSWORD_SECRET};
 use nexus_core::host::{HostEvent, HostPolicy, start_host};
 use nexus_core::identity::Identity;
+use nexus_core::keystore;
 use nexus_core::media::MediaFactory;
 use nexus_core::node::{Node, local_ipv4};
 use nexus_proto::p2p::Permissions;
@@ -48,6 +49,29 @@ enum Cmd {
         #[arg(long)]
         token: Option<String>,
     },
+    /// Set the unattended-access password (prompts), or remove it.
+    Password {
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Turn unattended access (login with the password, no one asked) on or off.
+    Unattended {
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+        /// Unattended sessions may only watch, not control.
+        #[arg(long)]
+        view_only: bool,
+    },
+    /// List trusted devices, or remove one by fingerprint (hex or prefix).
+    Trusted {
+        #[arg(long)]
+        remove: Option<String>,
+    },
+    /// Show recent connection activity on this computer.
+    Log {
+        #[arg(default_value_t = 20)]
+        n: usize,
+    },
 }
 
 fn main() -> Result<()> {
@@ -61,10 +85,15 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let dir = config::data_dir();
     let cfg = Config::load(&dir);
+    let profile = HostProfile::open(&dir);
     let (identity, created) =
-        Identity::load_or_create(&dir.join("device.key")).context("loading device identity")?;
+        keystore::load_identity(&profile.keystore, &dir).context("loading device identity")?;
     if created {
-        tracing::info!("created new device identity {}", identity.fingerprint());
+        tracing::info!(
+            "created new device identity {} (stored in {})",
+            identity.fingerprint(),
+            profile.keystore.backend_name()
+        );
     }
     let identity = Arc::new(identity);
 
@@ -122,23 +151,142 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
-        Some(Cmd::Host { yes }) => rt.block_on(headless_host(identity, cfg, yes)),
+        Some(Cmd::Password { clear }) => {
+            if clear {
+                profile.keystore.delete(PASSWORD_SECRET)?;
+                let mut cfg = cfg;
+                cfg.unattended = false;
+                cfg.save(&dir)?;
+                profile.audit.record(
+                    nexus_core::audit::AuditEvent::PasswordChanged,
+                    "local user",
+                    "",
+                    "",
+                    "removed",
+                );
+                println!("Password removed; unattended access is off.");
+                return Ok(());
+            }
+            let min = nexus_proto::password::MIN_PASSWORD_LEN;
+            let pw =
+                rpassword::prompt_password(format!("New password (at least {min} characters): "))?;
+            anyhow::ensure!(pw.chars().count() >= min, "too short");
+            anyhow::ensure!(
+                rpassword::prompt_password("Repeat: ")? == pw,
+                "passwords differ"
+            );
+            let rec = nexus_proto::password::PasswordRecord::create(pw.as_bytes())
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            profile.keystore.set(PASSWORD_SECRET, &rec.to_bytes())?;
+            profile.audit.record(
+                nexus_core::audit::AuditEvent::PasswordChanged,
+                "local user",
+                "",
+                "",
+                "set",
+            );
+            println!(
+                "Password saved in the {} (only an OPAQUE record, not the password).",
+                profile.keystore.backend_name()
+            );
+            println!("Enable password logins with: nexus unattended on");
+            Ok(())
+        }
+        Some(Cmd::Unattended { state, view_only }) => {
+            let mut cfg = cfg;
+            cfg.unattended = state == "on";
+            cfg.unattended_control = !view_only;
+            if cfg.unattended && profile.keystore.get(PASSWORD_SECRET)?.is_none() {
+                anyhow::bail!("set a password first: nexus password");
+            }
+            cfg.save(&dir)?;
+            println!(
+                "Unattended access {}{}",
+                if cfg.unattended { "ON" } else { "off" },
+                if cfg.unattended && view_only {
+                    " (view only)"
+                } else {
+                    ""
+                }
+            );
+            Ok(())
+        }
+        Some(Cmd::Trusted { remove }) => {
+            let mut cfg = cfg;
+            if let Some(prefix) = remove {
+                let before = cfg.trusted.len();
+                let p = prefix.to_lowercase();
+                cfg.trusted.retain(|d| !d.fingerprint.starts_with(&p));
+                anyhow::ensure!(
+                    cfg.trusted.len() < before,
+                    "no trusted device matches {prefix}"
+                );
+                cfg.save(&dir)?;
+                profile.audit.record(
+                    nexus_core::audit::AuditEvent::DeviceRemoved,
+                    "",
+                    &p,
+                    "",
+                    "removed via CLI",
+                );
+                println!("Removed.");
+            }
+            if cfg.trusted.is_empty() {
+                println!("No trusted devices.");
+            }
+            for d in &cfg.trusted {
+                let fp = nexus_proto::identity::Fingerprint::from_hex(&d.fingerprint)
+                    .map(|f| f.to_string())
+                    .unwrap_or_default();
+                println!(
+                    "{:<24} {fp}  added {}  ask={} password={} control={}  ({})",
+                    d.name,
+                    nexus_core::audit::format_utc(d.added),
+                    d.ask_consent,
+                    d.require_password,
+                    d.permissions.control,
+                    &d.fingerprint[..16]
+                );
+            }
+            Ok(())
+        }
+        Some(Cmd::Log { n }) => {
+            for e in profile.audit.recent(n).into_iter().rev() {
+                println!(
+                    "{}  {:<16} {:<20} {:<22} {}",
+                    nexus_core::audit::format_utc(e.ts),
+                    format!("{:?}", e.event),
+                    e.peer_name,
+                    e.addr,
+                    e.detail
+                );
+            }
+            Ok(())
+        }
+        Some(Cmd::Host { yes }) => rt.block_on(headless_host(identity, cfg, yes, profile)),
         None => {
             let node = Arc::new(Node::bind(identity, cfg.p2p_port)?);
-            ui::run(rt.handle().clone(), dir, cfg, node)
+            ui::run(rt.handle().clone(), dir, cfg, node, profile)
         }
     }
 }
 
-async fn headless_host(identity: Arc<Identity>, mut cfg: Config, yes: bool) -> Result<()> {
+async fn headless_host(
+    identity: Arc<Identity>,
+    mut cfg: Config,
+    yes: bool,
+    profile: HostProfile,
+) -> Result<()> {
     let node = Arc::new(Node::bind(identity.clone(), cfg.p2p_port)?);
     let port = node.local_addr()?.port();
     let policy = HostPolicy {
         name: cfg.device_name.clone(),
         require_consent: true,
         auto_permissions: Permissions::default(),
+        audit: Some(profile.audit.clone()),
     };
     let (host, mut events) = start_host(node.clone(), policy, MediaFactory::os(), true);
+    profile.restore(&cfg, &host);
     let _disc = nexus_core::discovery::Discovery::start(
         identity.fingerprint(),
         &cfg.device_name,
@@ -183,6 +331,24 @@ async fn headless_host(identity: Arc<Identity>, mut cfg: Config, yes: bool) -> R
         "  one-time code: {}",
         nexus_proto::code::display(&host.code())
     );
+    let (unattended, perms) = host.unattended();
+    println!(
+        "  unattended access: {}",
+        if unattended {
+            if perms.control {
+                "on"
+            } else {
+                "on (view only)"
+            }
+        } else {
+            "off"
+        }
+    );
+    println!(
+        "  trusted devices: {}   key store: {}",
+        host.trusted().len(),
+        profile.keystore.backend_name()
+    );
 
     while let Some(ev) = events.recv().await {
         match ev {
@@ -192,14 +358,19 @@ async fn headless_host(identity: Arc<Identity>, mut cfg: Config, yes: bool) -> R
                     req.peer.name, req.peer.fingerprint, req.peer.addr
                 );
                 let ok = yes || {
-                    print!("Allow? [y/N] ");
+                    print!("Allow? [y/N] (or 't' to allow and remember this device) ");
                     std::io::stdout().flush().ok();
                     let line = tokio::task::spawn_blocking(|| {
                         let mut s = String::new();
                         std::io::stdin().lock().read_line(&mut s).map(|_| s)
                     })
                     .await??;
-                    line.trim().eq_ignore_ascii_case("y")
+                    let l = line.trim().to_ascii_lowercase();
+                    if l == "t" && !req.trusted {
+                        req.allow_and_trust(Permissions::FULL);
+                        continue;
+                    }
+                    l == "y"
                 };
                 if ok {
                     req.allow(Permissions::FULL)
@@ -207,8 +378,15 @@ async fn headless_host(identity: Arc<Identity>, mut cfg: Config, yes: bool) -> R
                     req.deny()
                 }
             }
-            HostEvent::SessionStarted { peer, .. } => {
-                println!("Session started with {}", peer.name)
+            HostEvent::SessionStarted { peer, via, .. } => {
+                println!("Session started with {} ({via:?})", peer.name)
+            }
+            HostEvent::TrustedChanged => {
+                cfg.trusted = host.trusted();
+                cfg.save(&config::data_dir())?;
+                println!(
+                    "Device remembered — it can connect without a code (you will still be asked)."
+                );
             }
             HostEvent::SessionEnded { peer, reason } => {
                 println!("Session with {} ended: {reason}", peer.name);

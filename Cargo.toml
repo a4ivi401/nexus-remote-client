@@ -10,7 +10,7 @@ rust-version = "1.85"
 
 [workspace.dependencies]
 # Switch to { git = "https://github.com/a4ivi401/nexus-protocol", tag = "v0.1.0" } once the repo is published.
-nexus-proto = { path = "../nexus-protocol", features = ["tokio", "quic"] }
+nexus-proto = { path = "../nexus-protocol", features = ["tokio", "quic", "opaque"] }
 nexus-capture = { path = "crates/nexus-capture" }
 nexus-codec = { path = "crates/nexus-codec" }
 nexus-input = { path = "crates/nexus-input" }

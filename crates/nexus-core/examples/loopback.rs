@@ -31,6 +31,7 @@ async fn main() -> anyhow::Result<()> {
         name: "loopback".into(),
         require_consent: false,
         auto_permissions: Permissions::VIEW_ONLY,
+        audit: None,
     };
     let (host, _ev) = start_host(host_node.clone(), policy, media, true);
 

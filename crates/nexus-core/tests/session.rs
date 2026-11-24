@@ -66,6 +66,7 @@ fn setup() -> Setup {
         name: "test-host".into(),
         require_consent: true,
         auto_permissions: Permissions::default(),
+        audit: None,
     };
     let (host, mut events) = start_host(host_node.clone(), policy, media(log.clone()), true);
     tokio::spawn(async move {
@@ -226,6 +227,7 @@ async fn rejected_by_user() {
         name: "h".into(),
         require_consent: true,
         auto_permissions: Permissions::default(),
+        audit: None,
     };
     let (host, mut events) = start_host(host_node.clone(), policy, media(log), true);
     tokio::spawn(async move {

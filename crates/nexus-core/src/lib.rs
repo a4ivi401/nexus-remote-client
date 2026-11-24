@@ -2,9 +2,11 @@
 //! LAN discovery and Wake-on-LAN. UI-agnostic.
 #![forbid(unsafe_code)]
 
+pub mod audit;
 pub mod config;
 pub mod discovery;
 pub mod host;
+pub mod keystore;
 pub mod lockout;
 pub mod media;
 pub mod node;

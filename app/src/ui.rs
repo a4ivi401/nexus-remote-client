@@ -6,10 +6,10 @@ use anyhow::Result;
 use eframe::egui::{
     self, Color32, Event, Pos2, Rect, RichText, Sense, TextureHandle, TextureOptions, Vec2,
 };
-use nexus_core::config::{BookEntry, Config};
+use nexus_core::config::{BookEntry, Config, HostProfile, PASSWORD_SECRET};
 use nexus_core::discovery::Discovery;
 use nexus_core::host::{
-    ConsentRequest, HostEvent, HostHandle, HostPolicy, PeerSummary, start_host,
+    ConsentRequest, HostEvent, HostHandle, HostPolicy, PeerSummary, Via, start_host,
 };
 use nexus_core::media::MediaFactory;
 use nexus_core::node::{Node, local_ipv4};
@@ -26,7 +26,13 @@ use std::sync::Arc;
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot};
 
-pub fn run(rt: Handle, dir: PathBuf, cfg: Config, node: Arc<Node>) -> Result<()> {
+pub fn run(
+    rt: Handle,
+    dir: PathBuf,
+    cfg: Config,
+    node: Arc<Node>,
+    profile: HostProfile,
+) -> Result<()> {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Nexus Remote")
@@ -37,7 +43,16 @@ pub fn run(rt: Handle, dir: PathBuf, cfg: Config, node: Arc<Node>) -> Result<()>
     eframe::run_native(
         "Nexus Remote",
         opts,
-        Box::new(move |cc| Ok(Box::new(App::new(cc.egui_ctx.clone(), rt, dir, cfg, node)))),
+        Box::new(move |cc| {
+            Ok(Box::new(App::new(
+                cc.egui_ctx.clone(),
+                rt,
+                dir,
+                cfg,
+                node,
+                profile,
+            )))
+        }),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))
 }
@@ -72,6 +87,10 @@ struct App {
 
     consent: Option<ConsentRequest>,
     consent_control: bool,
+    consent_remember: bool,
+    profile: HostProfile,
+    pw1: String,
+    pw2: String,
     host_active: Option<PeerSummary>,
     log: Vec<String>,
 
@@ -86,12 +105,20 @@ struct App {
 }
 
 impl App {
-    fn new(ctx: egui::Context, rt: Handle, dir: PathBuf, cfg: Config, node: Arc<Node>) -> Self {
+    fn new(
+        ctx: egui::Context,
+        rt: Handle,
+        dir: PathBuf,
+        cfg: Config,
+        node: Arc<Node>,
+        profile: HostProfile,
+    ) -> Self {
         let _g = rt.enter();
         let policy = HostPolicy {
             name: cfg.device_name.clone(),
             require_consent: true,
             auto_permissions: Permissions::default(),
+            audit: Some(profile.audit.clone()),
         };
         let (host, host_events) = start_host(
             node.clone(),
@@ -99,6 +126,7 @@ impl App {
             MediaFactory::os(),
             cfg.accept_incoming,
         );
+        profile.restore(&cfg, &host);
 
         // Wake the UI when host events arrive.
         let (fwd_tx, fwd_rx) = mpsc::unbounded_channel();
@@ -157,6 +185,10 @@ impl App {
             show_server,
             consent: None,
             consent_control: true,
+            consent_remember: false,
+            profile,
+            pw1: String::new(),
+            pw2: String::new(),
             host_active: None,
             log: Vec::new(),
             addr_input: String::new(),
@@ -186,7 +218,12 @@ impl App {
                         egui::UserAttentionType::Critical,
                     ));
                     self.consent_control = true;
+                    self.consent_remember = false;
                     self.consent = Some(req);
+                }
+                HostEvent::TrustedChanged => {
+                    self.cfg.trusted = self.host.trusted();
+                    let _ = self.cfg.save(&self.dir);
                 }
                 HostEvent::SessionStarted { peer, .. } => {
                     self.note(format!("{} connected to this computer", peer.name));
@@ -398,6 +435,7 @@ impl App {
                 .on_hover_text(
                     "Self-hosted rendezvous/relay server for connections over the internet",
                 );
+            egui::CollapsingHeader::new("Security").show(ui, |ui| self.security_settings(ui));
             if !self.log.is_empty() {
                 ui.add_space(12.0);
                 ui.separator();
@@ -419,9 +457,13 @@ impl App {
                         self.pin = None;
                     }
                     ui.end_row();
-                    ui.label("Code");
+                    ui.label("Code / password");
+                    // Mask once it looks like a password rather than a code.
+                    let hide = self.code_input.trim().chars().count() > 9;
                     let r = ui.add(
-                        egui::TextEdit::singleline(&mut self.code_input).hint_text("XXXX-XXXX"),
+                        egui::TextEdit::singleline(&mut self.code_input)
+                            .hint_text("XXXX-XXXX, password, or empty if trusted")
+                            .password(hide),
                     );
                     if r.lost_focus()
                         && ui.input(|i| i.key_pressed(egui::Key::Enter))
@@ -599,6 +641,162 @@ impl App {
         });
     }
 
+    fn security_settings(&mut self, ui: &mut egui::Ui) {
+        // ---- unattended access ----
+        ui.label(RichText::new("Unattended access").strong());
+        ui.label(
+            RichText::new(
+                "Lets you connect with a password when nobody is at this computer. \
+                 Only a cryptographic record is stored, never the password.",
+            )
+            .weak(),
+        );
+        let has_pw = self.host.has_password();
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.pw1)
+                    .password(true)
+                    .hint_text("new password")
+                    .desired_width(140.0),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.pw2)
+                    .password(true)
+                    .hint_text("repeat")
+                    .desired_width(140.0),
+            );
+            if ui.button(if has_pw { "Change" } else { "Set" }).clicked() {
+                if self.pw1 != self.pw2 {
+                    self.note("Passwords differ");
+                } else {
+                    match self.host.set_password(Some(&self.pw1)) {
+                        Ok(Some(rec)) => match self.profile.keystore.set(PASSWORD_SECRET, &rec) {
+                            Ok(()) => self.note(format!(
+                                "Password saved ({})",
+                                self.profile.keystore.backend_name()
+                            )),
+                            Err(e) => self.note(format!("Could not store password: {e:#}")),
+                        },
+                        Ok(None) => {}
+                        Err(e) => self.note(format!("{e:#}")),
+                    }
+                }
+                self.pw1.clear();
+                self.pw2.clear();
+            }
+        });
+        let (mut on, perms) = self.host.unattended();
+        let mut control = perms.control;
+        let mut changed = false;
+        ui.add_enabled_ui(self.host.has_password(), |ui| {
+            changed |= ui
+                .checkbox(&mut on, "Allow password logins without asking")
+                .changed();
+            changed |= ui
+                .checkbox(&mut control, "…with mouse and keyboard control")
+                .changed();
+        });
+        if changed {
+            self.cfg.unattended = on;
+            self.cfg.unattended_control = control;
+            self.host
+                .set_unattended(on, self.cfg.unattended_permissions());
+            let _ = self.cfg.save(&self.dir);
+        }
+        if has_pw && ui.small_button("Remove password").clicked() {
+            let _ = self.host.set_password(None);
+            let _ = self.profile.keystore.delete(PASSWORD_SECRET);
+            self.cfg.unattended = false;
+            self.host
+                .set_unattended(false, self.cfg.unattended_permissions());
+            let _ = self.cfg.save(&self.dir);
+            self.note("Password removed");
+        }
+
+        // ---- trusted devices ----
+        ui.add_space(8.0);
+        ui.label(RichText::new("Trusted devices").strong());
+        let list = self.host.trusted();
+        if list.is_empty() {
+            ui.label(
+                RichText::new("None. Tick \"Remember this device\" when allowing a connection.")
+                    .weak(),
+            );
+        }
+        let mut dirty = false;
+        for mut d in list {
+            let fp = Fingerprint::from_hex(&d.fingerprint)
+                .map(|f| f.to_string())
+                .unwrap_or_default();
+            ui.group(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&d.name).strong());
+                    ui.label(RichText::new(fp).monospace().weak());
+                    if ui.small_button("Remove").clicked() {
+                        self.host.untrust(&d.fingerprint);
+                        dirty = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    let mut c = false;
+                    c |= ui.checkbox(&mut d.ask_consent, "ask me first").changed();
+                    c |= ui.checkbox(&mut d.permissions.control, "control").changed();
+                    c |= ui
+                        .checkbox(&mut d.require_password, "also require password")
+                        .on_hover_text("Two-factor: this device's key AND the password")
+                        .changed();
+                    if c {
+                        d.permissions.view = true;
+                        self.host.update_trusted(d.clone());
+                        dirty = true;
+                    }
+                });
+                ui.label(
+                    RichText::new(format!("added {}", nexus_core::audit::format_utc(d.added)))
+                        .weak()
+                        .small(),
+                );
+            });
+        }
+        if dirty {
+            self.cfg.trusted = self.host.trusted();
+            let _ = self.cfg.save(&self.dir);
+        }
+
+        // ---- activity ----
+        ui.add_space(8.0);
+        ui.label(RichText::new("Recent activity").strong());
+        let entries = self.host.audit().map(|a| a.recent(12)).unwrap_or_default();
+        if entries.is_empty() {
+            ui.label(RichText::new("Nothing yet.").weak());
+        }
+        for e in entries {
+            use nexus_core::audit::AuditEvent as E;
+            let color = match e.event {
+                E::AuthFailed | E::Locked | E::Denied => Color32::from_rgb(220, 90, 90),
+                E::SessionStarted => Color32::from_rgb(90, 170, 90),
+                _ => ui.visuals().weak_text_color(),
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(nexus_core::audit::format_utc(e.ts))
+                        .monospace()
+                        .small(),
+                );
+                ui.colored_label(color, format!("{:?}", e.event));
+                ui.label(RichText::new(format!("{} {} {}", e.peer_name, e.addr, e.detail)).small());
+            });
+        }
+        ui.label(
+            RichText::new(format!(
+                "Keys stored in: {}",
+                self.profile.keystore.backend_name()
+            ))
+            .weak()
+            .small(),
+        );
+    }
+
     fn consent_dialog(&mut self, ctx: &egui::Context) {
         let Some(req) = &self.consent else { return };
         let peer = req.peer.clone();
@@ -608,6 +806,9 @@ impl App {
             ui.heading("Incoming connection");
             ui.add_space(6.0);
             ui.label(format!("{} wants to connect to this computer.", peer.name));
+            if req.via == Via::TrustedKey {
+                ui.label(RichText::new("This is a device you trusted earlier.").weak());
+            }
             ui.label(
                 RichText::new(format!("From {}  ·  key {}", peer.addr, peer.fingerprint))
                     .monospace()
@@ -622,6 +823,15 @@ impl App {
                 &mut self.consent_control,
                 "Allow control of mouse and keyboard",
             );
+            if !req.trusted {
+                ui.checkbox(
+                    &mut self.consent_remember,
+                    "Remember this device (no code needed next time)",
+                )
+                .on_hover_text(
+                    "You will still be asked each time unless you change it under Security.",
+                );
+            }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if ui.button(RichText::new("Allow").strong()).clicked() {
@@ -646,7 +856,11 @@ impl App {
                 } else {
                     Permissions::VIEW_ONLY
                 };
-                req.allow(p);
+                if self.consent_remember {
+                    req.allow_and_trust(p)
+                } else {
+                    req.allow(p)
+                }
             } else {
                 req.deny();
             }

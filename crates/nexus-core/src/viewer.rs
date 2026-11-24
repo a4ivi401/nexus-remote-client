@@ -12,6 +12,7 @@ use nexus_proto::frame::{
 use nexus_proto::identity::{DeviceId, Fingerprint, PublicKey};
 use nexus_proto::mux::RelayRole;
 use nexus_proto::p2p::*;
+use nexus_proto::password::ViewerPassword;
 use nexus_proto::rdv::ErrorCode;
 use quinn::{Connection, RecvStream, SendStream};
 use std::net::SocketAddr;
@@ -28,8 +29,13 @@ pub enum ConnectError {
     /// intercepting the connection — the two are indistinguishable by design.
     #[error("wrong code, or the connection is being intercepted")]
     AuthFailed,
-    #[error("host refused: {0:?}")]
+    #[error("{}", deny_text(.0))]
     Denied(DenyReason),
+    #[error(
+        "enter the one-time code (XXXX-XXXX) or the computer's password (at least {} characters)",
+        nexus_proto::password::MIN_PASSWORD_LEN
+    )]
+    BadSecret,
     #[error("protocol error: {0:#}")]
     Protocol(anyhow::Error),
     #[error("{0}")]
@@ -39,6 +45,50 @@ pub enum ConnectError {
         "the host's key changed since your last session — refusing to connect (possible attack)"
     )]
     KeyChanged,
+}
+
+fn deny_text(r: &DenyReason) -> String {
+    match r {
+        DenyReason::BadCredentials => "wrong code or password".into(),
+        DenyReason::Locked { retry_after_secs } => {
+            format!("too many failed attempts — the computer is locked for {retry_after_secs} s")
+        }
+        DenyReason::RejectedByUser => "the person at the computer declined".into(),
+        DenyReason::MethodDisabled => {
+            "this computer doesn't accept that — enter its one-time code or password".into()
+        }
+        DenyReason::Busy => "the computer is already in a session".into(),
+    }
+}
+
+fn denied(r: DenyReason) -> ConnectError {
+    match r {
+        DenyReason::BadCredentials => ConnectError::AuthFailed,
+        r => ConnectError::Denied(r),
+    }
+}
+
+/// What the user typed into the code/password field.
+pub enum Secret {
+    /// Empty: log in as a trusted device.
+    None,
+    Code(zeroize::Zeroizing<String>),
+    Password(zeroize::Zeroizing<String>),
+}
+
+impl Secret {
+    pub fn parse(s: &str) -> Result<Self, ConnectError> {
+        let t = s.trim();
+        if t.is_empty() {
+            Ok(Self::None)
+        } else if let Some(c) = nexus_proto::code::normalize(t) {
+            Ok(Self::Code(c))
+        } else if t.chars().count() >= nexus_proto::password::MIN_PASSWORD_LEN {
+            Ok(Self::Password(zeroize::Zeroizing::new(t.to_string())))
+        } else {
+            Err(ConnectError::BadSecret)
+        }
+    }
 }
 
 /// How to reach the host.
@@ -66,6 +116,7 @@ pub struct ConnectParams {
     /// Pin the host key (from the address book). `None` = first contact,
     /// authenticated by the code alone.
     pub expected: Option<Fingerprint>,
+    /// One-time code, password, or empty (trusted device).
     pub code: String,
     pub my_name: String,
 }
@@ -172,38 +223,85 @@ pub async fn connect(
         .map_err(|_| proto(anyhow!("timeout")))?
         .map_err(proto)?;
 
-    let code = nexus_proto::code::normalize(&p.code).ok_or(ConnectError::AuthFailed)?;
     let cb = ChannelBinding {
         exporter: tls::exporter(&conn).map_err(proto)?,
         host_fp: host_key.fingerprint(),
         viewer_fp: node.identity.fingerprint(),
     };
-    let (state, msg_a) = ViewerAuth::start(code.as_bytes(), cb);
-    write_frame(
-        &mut tx,
-        &Control::AuthStart {
-            method: AuthMethod::OneTimeCode,
-            msg: msg_a,
-        },
-        MAX_CONTROL,
-    )
-    .await
-    .map_err(|e| proto(e.into()))?;
-    match recv(&mut rx).await.map_err(proto)? {
-        Control::AuthChallenge { msg, confirm } => {
-            let mine = state
-                .finish(&msg, &confirm)
-                .map_err(|_| ConnectError::AuthFailed)?;
+    match Secret::parse(&p.code)? {
+        Secret::Code(code) => {
+            let (state, msg_a) = ViewerAuth::start(code.as_bytes(), cb);
             write_frame(
                 &mut tx,
-                &Control::AuthConfirm { confirm: mine },
+                &Control::AuthStart {
+                    method: AuthMethod::OneTimeCode,
+                    msg: msg_a,
+                },
+                MAX_CONTROL,
+            )
+            .await
+            .map_err(|e| proto(e.into()))?;
+            match recv(&mut rx).await.map_err(proto)? {
+                Control::AuthChallenge { msg, confirm } => {
+                    let mine = state
+                        .finish(&msg, &confirm)
+                        .map_err(|_| ConnectError::AuthFailed)?;
+                    write_frame(
+                        &mut tx,
+                        &Control::AuthConfirm { confirm: mine },
+                        MAX_CONTROL,
+                    )
+                    .await
+                    .map_err(|e| proto(e.into()))?;
+                }
+                Control::AuthDenied { reason } => return Err(denied(reason)),
+                other => return Err(proto(anyhow!("unexpected {other:?}"))),
+            }
+        }
+        Secret::Password(pw) => {
+            let (state, ke1) =
+                ViewerPassword::start(pw.as_bytes(), cb).map_err(|_| ConnectError::AuthFailed)?;
+            write_frame(
+                &mut tx,
+                &Control::AuthStart {
+                    method: AuthMethod::Password,
+                    msg: ke1,
+                },
+                MAX_CONTROL,
+            )
+            .await
+            .map_err(|e| proto(e.into()))?;
+            match recv(&mut rx).await.map_err(proto)? {
+                Control::AuthPasswordChallenge { msg } => {
+                    // Argon2 runs here; keep it off the async workers.
+                    let ke3 = tokio::task::spawn_blocking(move || state.finish(&msg))
+                        .await
+                        .map_err(|e| proto(e.into()))?
+                        .map_err(|_| ConnectError::AuthFailed)?;
+                    write_frame(
+                        &mut tx,
+                        &Control::AuthPasswordFinish { msg: ke3 },
+                        MAX_CONTROL,
+                    )
+                    .await
+                    .map_err(|e| proto(e.into()))?;
+                }
+                Control::AuthDenied { reason } => return Err(denied(reason)),
+                other => return Err(proto(anyhow!("unexpected {other:?}"))),
+            }
+        }
+        Secret::None => {
+            write_frame(
+                &mut tx,
+                &Control::AuthStart {
+                    method: AuthMethod::TrustedKey,
+                    msg: Vec::new(),
+                },
                 MAX_CONTROL,
             )
             .await
             .map_err(|e| proto(e.into()))?;
         }
-        Control::AuthDenied { reason } => return Err(ConnectError::Denied(reason)),
-        other => return Err(proto(anyhow!("unexpected {other:?}"))),
     }
     // Consent may take a while on the host side.
     let ok = tokio::time::timeout(Duration::from_secs(90), recv(&mut rx))
@@ -216,10 +314,7 @@ pub async fn connect(
             host,
             monitors,
         } => (permissions, host, monitors),
-        Control::AuthDenied {
-            reason: DenyReason::BadCredentials,
-        } => return Err(ConnectError::AuthFailed),
-        Control::AuthDenied { reason } => return Err(ConnectError::Denied(reason)),
+        Control::AuthDenied { reason } => return Err(denied(reason)),
         other => return Err(proto(anyhow!("unexpected {other:?}"))),
     };
 

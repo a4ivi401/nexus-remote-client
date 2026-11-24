@@ -16,6 +16,20 @@ pub struct LanPeer {
     pub addrs: Vec<SocketAddr>,
 }
 
+/// Cheap, cloneable, thread-safe view of the devices found so far.
+#[derive(Clone, Default)]
+pub struct LanView(Arc<Mutex<HashMap<String, LanPeer>>>);
+
+impl LanView {
+    pub fn contains(&self, fp: &Fingerprint) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .values()
+            .any(|p| p.fingerprint == *fp)
+    }
+}
+
 pub struct Discovery {
     daemon: ServiceDaemon,
     peers: Arc<Mutex<HashMap<String, LanPeer>>>,
@@ -92,6 +106,11 @@ impl Discovery {
                 }
             })?;
         Ok(Self { daemon, peers })
+    }
+
+    /// A handle that outlives borrows of `self` (for background tasks).
+    pub fn view(&self) -> LanView {
+        LanView(self.peers.clone())
     }
 
     pub fn peers(&self) -> Vec<LanPeer> {

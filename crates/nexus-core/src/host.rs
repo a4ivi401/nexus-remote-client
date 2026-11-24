@@ -25,6 +25,13 @@ use zeroize::Zeroizing;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const CONSENT_TIMEOUT: Duration = Duration::from_secs(60);
+/// At most this many Wake-on-LAN requests per window, per host.
+const WAKE_LIMIT: usize = 10;
+const WAKE_WINDOW: Duration = Duration::from_secs(300);
+
+/// Sends a magic packet into the host's LAN. Returns packets sent.
+pub type WakeSender =
+    dyn Fn(nexus_proto::wol::MacAddr, Option<[u8; 6]>) -> Result<usize> + Send + Sync;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PeerSummary {
@@ -139,6 +146,8 @@ struct Shared {
     enabled: AtomicBool,
     busy: AtomicBool,
     lockout: Mutex<Lockout>,
+    wake_log: Mutex<Vec<Instant>>,
+    wake_sender: Mutex<Arc<WakeSender>>,
     kick: Notify,
     events: mpsc::UnboundedSender<HostEvent>,
 }
@@ -280,6 +289,12 @@ impl HostHandle {
         }
     }
 
+    /// Replace how magic packets are sent (tests).
+    #[doc(hidden)]
+    pub fn set_wake_sender(&self, f: Arc<WakeSender>) {
+        *self.0.wake_sender.lock().unwrap() = f;
+    }
+
     pub fn audit(&self) -> Option<Arc<AuditLog>> {
         self.0.policy.audit.clone()
     }
@@ -301,6 +316,8 @@ pub fn start_host(
         enabled: AtomicBool::new(enabled),
         busy: AtomicBool::new(false),
         lockout: Mutex::default(),
+        wake_log: Mutex::default(),
+        wake_sender: Mutex::new(Arc::new(crate::wol::send_magic)),
         kick: Notify::new(),
         events: tx,
     });
@@ -611,7 +628,7 @@ async fn handle(s: Arc<Shared>, conn: Connection) -> Result<()> {
         peer.fingerprint
     );
 
-    let reason = match run_session(&s, &conn, tx, rx, permissions).await {
+    let reason = match run_session(&s, &conn, tx, rx, permissions, &peer).await {
         Ok(r) => r,
         Err(e) => format!("{e:#}"),
     };
@@ -635,12 +652,53 @@ fn sanitize_name(n: &str) -> String {
     n.chars().filter(|c| !c.is_control()).take(64).collect()
 }
 
+/// Handle a viewer's request to wake a machine on this host's LAN.
+/// Needs the `wake` permission, is rate limited, and is audited.
+fn wake(
+    s: &Shared,
+    peer: &PeerSummary,
+    permissions: Permissions,
+    mac: nexus_proto::wol::MacAddr,
+    secure_on: Option<[u8; 6]>,
+) -> bool {
+    if !permissions.wake {
+        s.audit(
+            AuditEvent::Denied,
+            peer,
+            &format!("wake {mac} without permission"),
+        );
+        return false;
+    }
+    {
+        let now = Instant::now();
+        let mut log = s.wake_log.lock().unwrap();
+        log.retain(|t| now.duration_since(*t) < WAKE_WINDOW);
+        if log.len() >= WAKE_LIMIT {
+            s.audit(AuditEvent::Denied, peer, &format!("wake {mac}: rate limit"));
+            return false;
+        }
+        log.push(now);
+    }
+    let sender = s.wake_sender.lock().unwrap().clone();
+    match sender(mac, secure_on) {
+        Ok(_) => {
+            s.audit(AuditEvent::WakeSent, peer, &mac.to_string());
+            true
+        }
+        Err(e) => {
+            tracing::warn!("wake {mac} failed: {e:#}");
+            false
+        }
+    }
+}
+
 async fn run_session(
     s: &Arc<Shared>,
     conn: &Connection,
     mut ctl_tx: SendStream,
     mut ctl_rx: RecvStream,
     permissions: Permissions,
+    peer: &PeerSummary,
 ) -> Result<String> {
     let displays = (s.media.displays)()?;
     let mut monitor: u8 = 0;
@@ -735,7 +793,7 @@ async fn run_session(
                     }
                 }
                 Ok(Some(Control::WakeRequest { mac, secure_on })) => {
-                    let sent = permissions.wake && crate::wol::send_magic(mac, secure_on).is_ok();
+                    let sent = wake(s, peer, permissions, mac, secure_on);
                     send(&mut ctl_tx, &Control::WakeResult { mac, sent }).await?;
                 }
                 Ok(Some(Control::Disconnect { reason })) => break format!("viewer disconnected: {}", sanitize_name(&reason)),

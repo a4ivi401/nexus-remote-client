@@ -145,6 +145,8 @@ pub struct ViewerSession {
     pub frame: Arc<Mutex<FrameSlot>>,
     /// Set when the session ends.
     pub closed: Arc<Mutex<Option<String>>>,
+    /// Replies to `WakeRequest`, oldest first.
+    pub wake_results: Arc<Mutex<Vec<(nexus_proto::wol::MacAddr, bool)>>>,
     cmd: mpsc::UnboundedSender<ViewerCmd>,
     conn: Connection,
 }
@@ -330,10 +332,11 @@ pub async fn connect(
 
     let frame = Arc::new(Mutex::new(FrameSlot::default()));
     let closed = Arc::new(Mutex::new(None));
+    let wake_results: Arc<Mutex<Vec<(nexus_proto::wol::MacAddr, bool)>>> = Arc::default();
     let (cmd, cmd_rx) = mpsc::unbounded_channel();
 
     tokio::spawn(command_loop(conn.clone(), tx, input, cmd_rx));
-    tokio::spawn(control_reader(rx, closed.clone()));
+    tokio::spawn(control_reader(rx, closed.clone(), wake_results.clone()));
     tokio::spawn(video_receiver(
         conn.clone(),
         frame.clone(),
@@ -361,6 +364,7 @@ pub async fn connect(
         remote_addr,
         frame,
         closed,
+        wake_results,
         cmd,
         conn,
     })
@@ -414,7 +418,11 @@ async fn command_loop(
     }
 }
 
-async fn control_reader(mut rx: RecvStream, closed: Arc<Mutex<Option<String>>>) {
+async fn control_reader(
+    mut rx: RecvStream,
+    closed: Arc<Mutex<Option<String>>>,
+    wake_results: Arc<Mutex<Vec<(nexus_proto::wol::MacAddr, bool)>>>,
+) {
     loop {
         match read_frame::<Control, _>(&mut rx, MAX_CONTROL).await {
             Ok(Some(Control::Disconnect { reason })) => {
@@ -422,7 +430,8 @@ async fn control_reader(mut rx: RecvStream, closed: Arc<Mutex<Option<String>>>) 
                 return;
             }
             Ok(Some(Control::WakeResult { mac, sent })) => {
-                tracing::info!("wake {mac}: sent={sent}")
+                tracing::info!("wake {mac}: sent={sent}");
+                wake_results.lock().unwrap().push((mac, sent));
             }
             Ok(Some(other)) => tracing::debug!("host: {other:?}"),
             Ok(None) | Err(_) => return,
@@ -512,6 +521,54 @@ async fn video_receiver(
             }
         });
     }
+}
+
+/// Why a remote wake-up failed.
+#[derive(Debug, thiserror::Error)]
+pub enum WakeError {
+    #[error("{0}")]
+    Connect(#[from] ConnectError),
+    #[error(
+        "that computer is not allowed to wake others (grant \"wake\" in its Security settings)"
+    )]
+    NotAllowed,
+    #[error("the computer did not answer")]
+    NoReply,
+}
+
+/// Ask `relay` — a Nexus host in the *target's* LAN — to broadcast a
+/// Wake-on-LAN packet for every MAC in `macs`, then disconnect. Authenticates
+/// exactly like a normal session (usually as a trusted device, no secret).
+pub async fn wake_via(
+    node: &Arc<Node>,
+    p: ConnectParams,
+    macs: &[nexus_proto::wol::MacAddr],
+    secure_on: Option<[u8; 6]>,
+) -> Result<(), WakeError> {
+    let s = connect(node, p, Arc::new(|| {})).await?;
+    if !s.permissions.wake {
+        return Err(WakeError::NotAllowed);
+    }
+    for mac in macs {
+        s.send(ViewerCmd::Control(Control::WakeRequest {
+            mac: *mac,
+            secure_on,
+        }));
+    }
+    for _ in 0..200 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let results = s.wake_results.lock().unwrap().clone();
+        if results.iter().any(|(_, ok)| !ok) {
+            return Err(WakeError::NotAllowed);
+        }
+        if macs.iter().all(|m| results.iter().any(|(r, _)| r == m)) {
+            return Ok(());
+        }
+        if s.is_closed() {
+            break;
+        }
+    }
+    Err(WakeError::NoReply)
 }
 
 async fn establish(

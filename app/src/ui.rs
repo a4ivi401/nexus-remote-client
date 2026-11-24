@@ -17,6 +17,7 @@ use nexus_core::rendezvous::{RdvClient, RdvStatus};
 use nexus_core::viewer::{
     ConnectError, ConnectParams, PathKind, Route, ViewerCmd, ViewerSession, connect,
 };
+use nexus_core::wakeup;
 use nexus_proto::identity::DeviceId;
 use nexus_proto::identity::Fingerprint;
 use nexus_proto::p2p::{Control, Input, MouseButton, Permissions};
@@ -88,6 +89,9 @@ struct App {
     consent: Option<ConsentRequest>,
     consent_control: bool,
     consent_remember: bool,
+    consent_wake: bool,
+    wake_tx: mpsc::UnboundedSender<String>,
+    wake_rx: mpsc::UnboundedReceiver<String>,
     profile: HostProfile,
     pw1: String,
     pw2: String,
@@ -170,6 +174,7 @@ impl App {
             r
         });
 
+        let (wake_tx, wake_rx) = mpsc::unbounded_channel();
         Self {
             rt,
             dir,
@@ -186,6 +191,9 @@ impl App {
             consent: None,
             consent_control: true,
             consent_remember: false,
+            consent_wake: false,
+            wake_tx,
+            wake_rx,
             profile,
             pw1: String::new(),
             pw2: String::new(),
@@ -209,6 +217,9 @@ impl App {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        while let Ok(m) = self.wake_rx.try_recv() {
+            self.note(m);
+        }
         while let Ok(ev) = self.host_events.try_recv() {
             match ev {
                 HostEvent::Consent(req) => {
@@ -219,6 +230,7 @@ impl App {
                     ));
                     self.consent_control = true;
                     self.consent_remember = false;
+                    self.consent_wake = false;
                     self.consent = Some(req);
                 }
                 HostEvent::TrustedChanged => {
@@ -285,6 +297,7 @@ impl App {
                         fingerprint: fp,
                         device_id,
                         macs: s.host.macs.iter().map(|m| m.to_string()).collect(),
+                        wake_via: prev.as_ref().and_then(|p| p.wake_via.clone()),
                     });
                     let _ = self.cfg.save(&self.dir);
                     self.viewer = Some(ViewerUi {
@@ -526,7 +539,8 @@ impl App {
             ui.add_space(12.0);
             ui.label(RichText::new("Address book").strong());
             let mut remove = None;
-            for (i, e) in self.cfg.address_book.clone().into_iter().enumerate() {
+            let book = self.cfg.address_book.clone();
+            for (i, e) in book.clone().into_iter().enumerate() {
                 ui.horizontal(|ui| {
                     let id = e.device_id.and_then(DeviceId::new);
                     let place = match (id, e.addr) {
@@ -546,15 +560,48 @@ impl App {
                         };
                         self.pin = Fingerprint::from_hex(&e.fingerprint);
                     }
-                    if let Some(mac) = e.macs.first().and_then(|m| m.parse().ok())
-                        && ui
-                            .small_button("Wake")
-                            .on_hover_text(format!("Send Wake-on-LAN to {mac}"))
-                            .clicked()
-                    {
-                        match nexus_core::wol::send_magic(mac, None) {
-                            Ok(_) => self.note(format!("Wake-on-LAN sent to {}", e.name)),
-                            Err(err) => self.note(format!("Wake-on-LAN failed: {err:#}")),
+                    if !e.macs.is_empty() {
+                        let via = e
+                            .wake_via
+                            .as_ref()
+                            .and_then(|f| book.iter().find(|b| &b.fingerprint == f));
+                        let hint = match via {
+                            Some(v) => format!("Wake-on-LAN: here and from {}", v.name),
+                            None => "Wake-on-LAN broadcast on this network".to_string(),
+                        };
+                        if ui.small_button("Wake").on_hover_text(hint).clicked() {
+                            self.start_wake(ui.ctx(), &e, via.cloned());
+                        }
+                        let cands: Vec<BookEntry> =
+                            e.relay_candidates(&book).into_iter().cloned().collect();
+                        if !cands.is_empty() || via.is_some() {
+                            let mut sel = e.wake_via.clone();
+                            egui::ComboBox::from_id_salt(("wake-via", i))
+                                .width(110.0)
+                                .selected_text(match via {
+                                    Some(v) => format!("via {}", v.name),
+                                    None => "via…".to_string(),
+                                })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut sel, None, "this network only");
+                                    for c in &cands {
+                                        ui.selectable_value(
+                                            &mut sel,
+                                            Some(c.fingerprint.clone()),
+                                            &c.name,
+                                        );
+                                    }
+                                })
+                                .response
+                                .on_hover_text(
+                                    "Another computer in that network that sends the wake-up \
+                                     packet when you are away. It must trust this device with \
+                                     the \"wake\" permission.",
+                                );
+                            if sel != e.wake_via {
+                                self.cfg.address_book[i].wake_via = sel;
+                                let _ = self.cfg.save(&self.dir);
+                            }
                         }
                     }
                     if ui.small_button("✕").clicked() {
@@ -565,6 +612,46 @@ impl App {
             if let Some(i) = remove {
                 self.cfg.address_book.remove(i);
                 let _ = self.cfg.save(&self.dir);
+            }
+        });
+    }
+
+    /// Wake `target` here and, if configured, from a computer in its network;
+    /// then watch for it to appear.
+    fn start_wake(&mut self, ctx: &egui::Context, target: &BookEntry, relay: Option<BookEntry>) {
+        let (node, rdv, tx, ctx) = (
+            self.node.clone(),
+            self.rdv.clone(),
+            self.wake_tx.clone(),
+            ctx.clone(),
+        );
+        let lan = self.discovery.as_ref().map(|d| d.view());
+        let (target, me) = (target.clone(), self.cfg.device_name.clone());
+        self.note(format!("Waking {}…", target.name));
+        self.rt.spawn(async move {
+            let say = |m: String| {
+                let _ = tx.send(m);
+                ctx.request_repaint();
+            };
+            match wakeup::wake(&node, rdv.as_ref(), &target, relay.as_ref(), &me).await {
+                Ok(rep) => {
+                    say(rep.describe(&target.name, relay.as_ref().map(|r| r.name.as_str())));
+                    if rep.any_sent() {
+                        let up = wakeup::wait_online(
+                            rdv.as_ref(),
+                            lan.as_ref(),
+                            &target,
+                            std::time::Duration::from_secs(180),
+                        )
+                        .await;
+                        say(if up {
+                            format!("{} is online — you can connect now", target.name)
+                        } else {
+                            format!("{} did not come online within 3 minutes", target.name)
+                        });
+                    }
+                }
+                Err(e) => say(format!("Wake failed: {e:#}")),
             }
         });
     }
@@ -740,13 +827,19 @@ impl App {
                 ui.horizontal(|ui| {
                     let mut c = false;
                     c |= ui.checkbox(&mut d.ask_consent, "ask me first").changed();
+                    c |= ui.checkbox(&mut d.permissions.view, "view").changed();
                     c |= ui.checkbox(&mut d.permissions.control, "control").changed();
+                    c |= ui
+                        .checkbox(&mut d.permissions.wake, "wake others")
+                        .on_hover_text(
+                            "May ask this computer to send Wake-on-LAN packets into its network",
+                        )
+                        .changed();
                     c |= ui
                         .checkbox(&mut d.require_password, "also require password")
                         .on_hover_text("Two-factor: this device's key AND the password")
                         .changed();
                     if c {
-                        d.permissions.view = true;
                         self.host.update_trusted(d.clone());
                         dirty = true;
                     }
@@ -823,6 +916,13 @@ impl App {
                 &mut self.consent_control,
                 "Allow control of mouse and keyboard",
             );
+            ui.checkbox(
+                &mut self.consent_wake,
+                "Allow it to wake other computers on this network",
+            )
+            .on_hover_text(
+                "Lets that device use this computer to send Wake-on-LAN packets into your network",
+            );
             if !req.trusted {
                 ui.checkbox(
                     &mut self.consent_remember,
@@ -851,10 +951,13 @@ impl App {
                         control: true,
                         clipboard: false,
                         files: false,
-                        wake: false,
+                        wake: self.consent_wake,
                     }
                 } else {
-                    Permissions::VIEW_ONLY
+                    Permissions {
+                        wake: self.consent_wake,
+                        ..Permissions::VIEW_ONLY
+                    }
                 };
                 if self.consent_remember {
                     req.allow_and_trust(p)

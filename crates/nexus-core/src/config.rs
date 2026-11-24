@@ -59,6 +59,34 @@ pub struct BookEntry {
     pub device_id: Option<u32>,
     /// For Wake-on-LAN.
     pub macs: Vec<String>,
+    /// Fingerprint (hex) of another address-book computer in this one's
+    /// network that sends the Wake-on-LAN packet when we are not on that
+    /// network ourselves.
+    #[serde(default)]
+    pub wake_via: Option<String>,
+}
+
+impl BookEntry {
+    /// Other entries that live on the same /24 as this one, judging by their
+    /// last known LAN addresses. Good candidates for `wake_via`.
+    pub fn relay_candidates<'a>(&self, book: &'a [BookEntry]) -> Vec<&'a BookEntry> {
+        fn net(a: &SocketAddr) -> Option<[u8; 3]> {
+            match a.ip() {
+                std::net::IpAddr::V4(v) if v.is_private() => {
+                    let o = v.octets();
+                    Some([o[0], o[1], o[2]])
+                }
+                _ => None,
+            }
+        }
+        let Some(mine) = self.addr.as_ref().and_then(net) else {
+            return Vec::new();
+        };
+        book.iter()
+            .filter(|e| e.fingerprint != self.fingerprint)
+            .filter(|e| e.addr.as_ref().and_then(net) == Some(mine))
+            .collect()
+    }
 }
 
 impl Default for Config {
@@ -128,9 +156,12 @@ impl Config {
     pub fn unattended_permissions(&self) -> nexus_proto::p2p::Permissions {
         use nexus_proto::p2p::Permissions;
         if self.unattended_control {
+            // Whoever may control this computer could send a magic packet
+            // from it anyway.
             Permissions {
                 view: true,
                 control: true,
+                wake: true,
                 ..Default::default()
             }
         } else {

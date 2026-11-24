@@ -29,6 +29,7 @@ pub enum AuditEvent {
     DeviceTrusted,
     DeviceRemoved,
     PasswordChanged,
+    WakeSent,
 }
 
 const MAX_BYTES: u64 = 2 * 1024 * 1024;

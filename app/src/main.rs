@@ -34,8 +34,19 @@ enum Cmd {
         #[arg(long)]
         yes: bool,
     },
-    /// Send a Wake-on-LAN packet into the local network.
-    Wake { mac: nexus_proto::wol::MacAddr },
+    /// Wake a computer: a MAC address, or the name of an address-book entry.
+    /// Always broadcasts here; with --via (or the entry's saved "via") a
+    /// trusted Nexus computer in the target's network sends it too.
+    Wake {
+        /// MAC address (AA:BB:CC:DD:EE:FF) or address-book name
+        target: String,
+        /// Address-book name of a computer in the target's network
+        #[arg(long)]
+        via: Option<String>,
+        /// Wait for the computer to come online
+        #[arg(long)]
+        wait: bool,
+    },
     /// Print this device's fingerprint and listening addresses.
     Id,
     /// Show or set the rendezvous server (empty address = LAN only).
@@ -101,10 +112,9 @@ fn main() -> Result<()> {
     let _guard = rt.enter();
 
     match cli.cmd {
-        Some(Cmd::Wake { mac }) => {
-            nexus_core::wol::send_magic(mac, None)?;
-            println!("Magic packet sent to {mac}");
-            Ok(())
+        Some(Cmd::Wake { target, via, wait }) => {
+            let node = Arc::new(Node::bind(identity, 0)?);
+            rt.block_on(wake_cmd(node, cfg, target, via, wait))
         }
         Some(Cmd::Id) => {
             println!("Fingerprint: {}", identity.fingerprint());
@@ -404,6 +414,110 @@ async fn headless_host(
                 );
             }
         }
+    }
+    Ok(())
+}
+
+fn find_entry<'a>(book: &'a [config::BookEntry], name: &str) -> Result<&'a config::BookEntry> {
+    let n = name.to_lowercase();
+    let hits: Vec<_> = book
+        .iter()
+        .filter(|e| e.name.to_lowercase().starts_with(&n))
+        .collect();
+    match hits.as_slice() {
+        [one] => Ok(one),
+        [] => anyhow::bail!("no address-book entry named '{name}' (connect to it once first)"),
+        many => anyhow::bail!(
+            "'{name}' is ambiguous: {}",
+            many.iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+async fn wake_cmd(
+    node: Arc<Node>,
+    cfg: Config,
+    target: String,
+    via: Option<String>,
+    wait: bool,
+) -> Result<()> {
+    use nexus_core::rendezvous::RdvClient;
+    let book = &cfg.address_book;
+    let entry = match target.parse::<nexus_proto::wol::MacAddr>() {
+        Ok(mac) => config::BookEntry {
+            name: mac.to_string(),
+            addr: None,
+            fingerprint: String::new(),
+            device_id: None,
+            macs: vec![mac.to_string()],
+            wake_via: None,
+        },
+        Err(_) => find_entry(book, &target)?.clone(),
+    };
+    let relay = match via {
+        Some(name) => Some(find_entry(book, &name)?.clone()),
+        None => entry
+            .wake_via
+            .as_ref()
+            .and_then(|f| book.iter().find(|e| &e.fingerprint == f))
+            .cloned(),
+    };
+    let rdv = match cfg.rdv() {
+        Some(rc) => {
+            let r = RdvClient::start(node.clone(), rc);
+            if relay.is_some() || wait {
+                let _ = r.online(std::time::Duration::from_secs(8)).await;
+            }
+            Some(r)
+        }
+        None => None,
+    };
+    let report = nexus_core::wakeup::wake(
+        &node,
+        rdv.as_ref(),
+        &entry,
+        relay.as_ref(),
+        &cfg.device_name,
+    )
+    .await?;
+    println!(
+        "{}",
+        report.describe(&entry.name, relay.as_ref().map(|r| r.name.as_str()))
+    );
+    anyhow::ensure!(report.any_sent(), "no wake-up packet could be sent");
+    if wait {
+        println!(
+            "Waiting for {} to come online (up to 3 minutes)…",
+            entry.name
+        );
+        let disc = nexus_core::discovery::Discovery::start(
+            nexus_proto::identity::Fingerprint([0; 32]),
+            &cfg.device_name,
+            0,
+            false,
+            || {},
+        )
+        .ok();
+        let lan = disc.as_ref().map(|d| d.view());
+        let up = nexus_core::wakeup::wait_online(
+            rdv.as_ref(),
+            lan.as_ref(),
+            &entry,
+            std::time::Duration::from_secs(180),
+        )
+        .await;
+        println!(
+            "{}",
+            if up {
+                "Online."
+            } else {
+                "Did not come online in time."
+            }
+        );
+        anyhow::ensure!(up, "timed out");
     }
     Ok(())
 }

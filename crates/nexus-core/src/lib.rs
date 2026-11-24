@@ -12,6 +12,7 @@ pub mod media;
 pub mod node;
 pub mod rendezvous;
 pub mod viewer;
+pub mod wakeup;
 pub mod wol;
 
 pub use nexus_proto as proto;

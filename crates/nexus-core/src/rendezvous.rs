@@ -43,12 +43,14 @@ pub enum RdvStatus {
 }
 
 type Pending = Arc<Mutex<HashMap<DeviceId, oneshot::Sender<Result<Rendezvous, ErrorCode>>>>>;
+type PresenceSlot = Arc<Mutex<Option<oneshot::Sender<Vec<DeviceId>>>>>;
 
 #[derive(Clone)]
 pub struct RdvClient {
     status: watch::Receiver<RdvStatus>,
     cmd: mpsc::UnboundedSender<ClientMsg>,
     pending: Pending,
+    presence: PresenceSlot,
     stop: Arc<watch::Sender<bool>>,
 }
 
@@ -58,18 +60,21 @@ impl RdvClient {
         let (cmd, cmd_rx) = mpsc::unbounded_channel();
         let (stop_tx, stop_rx) = watch::channel(false);
         let pending: Pending = Arc::default();
+        let presence: PresenceSlot = Arc::default();
         tokio::spawn(supervise(
             node,
             cfg,
             status_tx,
             cmd_rx,
             pending.clone(),
+            presence.clone(),
             stop_rx,
         ));
         Self {
             status,
             cmd,
             pending,
+            presence,
             stop: Arc::new(stop_tx),
         }
     }
@@ -123,6 +128,19 @@ impl RdvClient {
         }
     }
 
+    /// Which of `ids` are online right now.
+    pub async fn presence(&self, ids: Vec<DeviceId>) -> Result<Vec<DeviceId>> {
+        let (tx, rx) = oneshot::channel();
+        *self.presence.lock().unwrap() = Some(tx);
+        self.cmd
+            .send(ClientMsg::Presence { ids })
+            .map_err(|_| anyhow!("not connected"))?;
+        tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .map_err(|_| anyhow!("server did not answer"))?
+            .map_err(|_| anyhow!("connection lost"))
+    }
+
     pub fn shutdown(&self) {
         let _ = self.stop.send(true);
     }
@@ -160,6 +178,7 @@ async fn supervise(
     status: watch::Sender<RdvStatus>,
     mut cmd_rx: mpsc::UnboundedReceiver<ClientMsg>,
     pending: Pending,
+    presence: PresenceSlot,
     mut stop: watch::Receiver<bool>,
 ) {
     let mut backoff = Duration::from_secs(1);
@@ -167,7 +186,7 @@ async fn supervise(
         let _ = status.send(RdvStatus::Connecting);
         let started = Instant::now();
         let r = tokio::select! {
-            r = session(&node, &mut cfg, &status, &mut cmd_rx, &pending) => r,
+            r = session(&node, &mut cfg, &status, &mut cmd_rx, &pending, &presence) => r,
             _ = stop.wait_for(|s| *s) => return,
         };
         let msg = match r {
@@ -196,6 +215,7 @@ async fn session(
     status: &watch::Sender<RdvStatus>,
     cmd_rx: &mut mpsc::UnboundedReceiver<ClientMsg>,
     pending: &Pending,
+    presence: &PresenceSlot,
 ) -> Result<()> {
     let server_addr = resolve(&cfg.server).await?;
     let conn = node
@@ -292,6 +312,11 @@ async fn session(
                     rendezvous.relay_addr = normalize_relay(rendezvous.relay_addr, server_addr);
                     tracing::info!("incoming connection request from {from}");
                     tokio::spawn(prepare_host(node.clone(), rendezvous));
+                }
+                Some(ServerMsg::Presence { online }) => {
+                    if let Some(tx) = presence.lock().unwrap().take() {
+                        let _ = tx.send(online);
+                    }
                 }
                 Some(ServerMsg::Error { code, message }) => tracing::warn!("server error {code:?}: {message}"),
                 Some(_) => {}

@@ -2,7 +2,7 @@
 
 A free, open-source remote desktop in the spirit of AnyDesk, built to be self-hosted. Written in Rust.
 
-> **Status: v0.3 rewrite, milestone M3.**
+> **Status: v0.3 rewrite, milestone M4.**
 > - **LAN:** direct connections, no internet and no server needed.
 > - **Internet:** connect by 9-digit ID through your own [nexus-remote-server](https://github.com/a4ivi401/nexus-remote-server). Peers try a direct path with NAT hole punching first and fall back to the end-to-end-encrypted relay.
 
@@ -10,7 +10,10 @@ A free, open-source remote desktop in the spirit of AnyDesk, built to be self-ho
 
 - **Remote control:** screen streamed as H.264 (OpenH264, built in) over QUIC; mouse and keyboard injected on the host. Keys are sent by physical position, so the host's keyboard layout applies.
 - **LAN without internet:** other computers running Nexus show up automatically (mDNS), or you connect by IP address. No server involved.
-- **Wake-on-LAN:** the address book remembers a host's MAC address after the first session. Wake it from the app (`Wake`) or the CLI (`nexus wake AA:BB:CC:DD:EE:FF`).
+- **Wake-on-LAN:** the address book remembers a host's MAC address after the first session.
+  - On the same network: **Wake** in the app, or `nexus wake <name|MAC>`.
+  - From anywhere: pick **via…** — another of your computers in the target's network — and it sends the wake-up packet from inside that network. The internet server can't do this, it isn't on your LAN. After the wake-up, Nexus watches for the computer to come online and tells you.
+  - The relay computer must trust your device with the **wake** permission (*Security → Trusted devices*). Wake-only trust needs no screen access and no prompt, and wake requests are rate-limited and logged.
 - **Security:**
   - Each device has an Ed25519 key, and both sides authenticate the QUIC/TLS 1.3 connection with their keys.
   - The one-time code is verified with **SPAKE2 bound to the TLS session**. A man-in-the-middle, including a malicious server, cannot pass verification, and an attacker gets exactly one guess per attempt.
@@ -37,7 +40,7 @@ nexus trusted [--remove <fingerprint>]   # list/remove trusted devices
 nexus log [N]              # recent connection activity
 nexus host            # headless host: prints ID/address + one-time code, asks y/N per connection
 nexus id              # this device's key fingerprint and addresses
-nexus wake <MAC>      # send Wake-on-LAN into the local network
+nexus wake <MAC|name> [--via <name>] [--wait]   # Wake-on-LAN, here or through another computer
 ```
 
 Default port: **UDP 7710**. Allow it in the host's firewall; it is only needed for LAN and direct connections.
@@ -82,7 +85,6 @@ app/                   `nexus` binary: egui UI + CLI
 
 ## Roadmap
 
-- M4: Wake-on-LAN through another host in the target's network
 - M5: clipboard, adaptive bitrate, hardware codecs, Windows service (UAC / login screen), signed installers
 
 License: MIT OR Apache-2.0

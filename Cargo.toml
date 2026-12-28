@@ -1,30 +1,39 @@
-[package]
-name = "nexus-remote-client"
-version = "0.2.0"
-edition = "2024"
+[workspace]
+resolver = "3"
+members = ["crates/*", "app"]
 
-[dependencies]
-base64 = "0.23.0"
-chacha20poly1305 = "0.11.0"
-clap = { version = "4.6.4", features = ["derive", "env"] }
-colored = "3.1.1"
-console = "0.16.4"
-dirs = "6.0.0"
-futures = "0.3.33"
-gstreamer = "0.25.3"
-gstreamer-app = "0.25.2"
-gstreamer-sdp = "0.25.3"
-gstreamer-video = "0.25.3"
-gstreamer-webrtc = "0.25.2"
-indicatif = "0.18.6"
-inquire = "0.9.4"
-rand = "0.10.2"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
-sha2 = "0.11.0"
-tokio = { version = "1.53.1", features = ["full"] }
-tokio-tungstenite = "0.30.0"
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.19", features = ["env-filter"] }
-tungstenite = "0.30.0"
-url = "2.5.8"
+[workspace.package]
+version = "0.4.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.88"
+repository = "https://github.com/a4ivi401/nexus-remote-client"
+
+[workspace.dependencies]
+# To work on both repositories at once, add to .cargo/config.toml:
+#   [patch."https://github.com/a4ivi401/nexus-protocol"]
+#   nexus-proto = { path = "../nexus-protocol" }
+nexus-proto = { git = "https://github.com/a4ivi401/nexus-protocol", tag = "v0.3.3", features = ["tokio", "quic", "opaque"] }
+nexus-capture = { path = "crates/nexus-capture" }
+nexus-codec = { path = "crates/nexus-codec" }
+nexus-input = { path = "crates/nexus-input" }
+nexus-core = { path = "crates/nexus-core" }
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zeroize = "1.9"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# Stripping proc macros breaks them on recent macOS ("can't find crate").
+[profile.release.build-override]
+strip = false
+
+[profile.dev.package."*"]
+opt-level = 2   # openh264 / scaling are unusably slow unoptimized

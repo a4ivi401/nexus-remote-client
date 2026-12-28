@@ -1,108 +1,110 @@
-<div align="center">
+# Nexus Remote
 
-# 🚀 Nexus Remote Client
+A free, open-source remote desktop in the spirit of AnyDesk, built to be self-hosted. Written in Rust.
 
-**Ultra-low latency, cross-platform open-source remote desktop client built with Rust, GStreamer, and WebRTC**
+> **Status: v0.4, macOS and Windows.**
+> - **LAN:** direct connections, no internet and no server needed.
+> - **Internet:** connect by 9-digit ID through your own [nexus-remote-server](https://github.com/a4ivi401/nexus-remote-server). Peers try a direct path with NAT hole punching first and fall back to the end-to-end-encrypted relay.
 
-[![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
-[![Rust](https://img.shields.io/badge/rust-2024-orange?style=flat-square)](https://www.rust-lang.org/)
-[![Build Releases](https://github.com/a4ivi4/nexus-remote-client/actions/workflows/build-all.yml/badge.svg)](https://github.com/a4ivi4/nexus-remote-client/actions/workflows/build-all.yml)
+## Install
 
-**P2P WebRTC · H.264 Hardware-Accelerated Video · End-to-End Encryption · Zero-Latency**
+Download the latest [release](https://github.com/a4ivi401/nexus-remote-client/releases):
 
-</div>
+- **macOS 13+** (Intel and Apple silicon): open the `.dmg` and drag the app to Applications. The app is not notarized yet, so on the first start macOS blocks it: open System Settings → Privacy & Security and click **Open Anyway**.
+- **Windows 10/11 x64**: unpack the `.zip` and run `nexus.exe`. SmartScreen warns about an unsigned app: **More info → Run anyway**.
 
----
+Then run `nexus doctor` (on macOS: `"/Applications/Nexus Remote.app/Contents/MacOS/nexus" doctor`) to check permissions.
 
-## 📋 Обзор
+## Features
 
-**Nexus Remote Client** — это быстрый, открытый и кроссплатформенный аналог AnyDesk и TeamViewer. Приложение спроектировано для удалённого управления с ультранизкой задержкой (zero-latency) через прямой WebRTC P2P-канал с кодированием H.264.
+- **Remote control:** screen streamed as H.264 (OpenH264, built in) over QUIC; mouse and keyboard injected on the host. Keys are sent by physical position, so the host's keyboard layout applies.
+- **LAN without internet:** other computers running Nexus show up automatically (mDNS), or you connect by IP address. No server involved.
+- **Clipboard:** copied text is shared in both directions if the host allows it. Only what is copied *during* the session is sent, up to 512 KiB.
+- **Adapts to the network:** the host lowers the video bitrate when the connection can't keep up and raises it again later. The viewer picks the upper limit (*Low / Normal / High quality*).
+- **Wake-on-LAN:** the address book remembers a host's MAC address after the first session.
+  - On the same network: **Wake** in the app, or `nexus wake <name|MAC>`.
+  - From anywhere: pick **via…** — another of your computers in the target's network — and it sends the wake-up packet from inside that network. The internet server can't do this, it isn't on your LAN. After the wake-up, Nexus watches for the computer to come online and tells you.
+  - The relay computer must trust your device with the **wake** permission (*Security → Trusted devices*). Wake-only trust needs no screen access and no prompt, and wake requests are rate-limited and logged.
+- **Security:**
+  - Each device has an Ed25519 key, and both sides authenticate the QUIC/TLS 1.3 connection with their keys.
+  - The one-time code is verified with **SPAKE2 bound to the TLS session**. A man-in-the-middle, including a malicious server, cannot pass verification, and an attacker gets exactly one guess per attempt.
+  - The code is single-use and rotates after each successful login.
+  - After 5 wrong codes the host locks out with exponential backoff.
+  - The host user must click **Allow** for every session, and can grant view-only access.
+  - While someone is connected, a red "is connected to this computer" banner stays on top with a **Disconnect** button.
+  - Hosts already saved in the address book are **pinned** by key.
+  - **Unattended access:** set a permanent password (`nexus password` or *Security* in the app). It is checked with **OPAQUE** bound to the TLS session; the host stores only a cryptographic record, never the password. Minimum 10 characters, with the same lockout as codes.
+  - **Trusted devices:** tick *Remember this device* when allowing a connection, and that device can connect without a code. Per device you choose: ask me first, allow control, and also require the password (two-factor: key + password). Remove a device at any time.
+  - **Keys in the OS key store:** the device key and the password record live in the macOS Keychain or Windows Credential Manager, not in plain files (`NEXUS_KEYSTORE=file` forces owner-only files, e.g. for unsigned dev builds).
+  - **Activity log:** failed logins, lockouts, sessions and trust changes are recorded locally (`nexus log`, or *Security → Recent activity*).
 
-| Особенность | Описание |
-|-------------|----------|
-| **Signaling Protocol v2** | Автоматическая генерация 6-значных Session ID, авторизация подключений |
-| **GStreamer WebRTC** | Аппаратный захват экрана (`dxgiscreencapsrc`, `avfvideosrc`, `ximagesrc`) и low-latency H.264 кодек |
-| **P2P NAT Traversal** | Автоматический STUN / TURN fallback |
-| **Кроссплатформенность** | Готовые сборки для Windows (MSI + Portable ZIP), Linux (.deb + Tarball) и macOS (.pkg + Tarball) |
-| **E2E Шифрование** | ChaCha20-Poly1305 и SHA-256 |
+Protocol specification: [nexus-protocol/PROTOCOL.md](https://github.com/a4ivi401/nexus-protocol/blob/master/PROTOCOL.md).
 
----
+## Usage
 
-## ⚙️ Настройка адреса сигнального сервера
-
-Клиент поддерживает несколько способов задания адреса сигнального сервера с чётким приоритетом:
-
-1. **CLI аргумент `--server` / `-s`**:
-   ```bash
-   nexus-remote-client --server ws://46.101.237.80:3000/ws
-   nexus-remote-client host -s ws://46.101.237.80:3000/ws
-   nexus-remote-client connect 849201 -s ws://46.101.237.80:3000/ws
-   ```
-2. **Переменная окружения `NEXUS_SERVER`**:
-   ```bash
-   export NEXUS_SERVER="ws://46.101.237.80:3000/ws"
-   nexus-remote-client
-   ```
-3. **Конфигурационный файл (`config.json`)**:
-   Настройки сохраняются автоматически в каталог данных ОС:
-   - **Linux**: `~/.config/nexus-remote/config.json`
-   - **Windows**: `%APPDATA%\NexusRemote\config.json`
-   - **macOS**: `~/Library/Application Support/NexusRemote/config.json`
-4. **Интерактивное CLI / TUI Меню**:
-   При запуске `nexus-remote-client` без параметров выберите пункт `⚙️ Settings` для смены и сохранения адреса сервера.
-
----
-
-## 🚀 Использование
-
-### 1. Интерактивный режим (TUI)
 ```bash
-nexus-remote-client
+nexus                 # desktop app
+nexus server example.com [--key <hex>] [--token <t>]   # use a rendezvous server
+nexus password [--clear]   # set/remove the unattended-access password (prompts)
+nexus unattended on|off [--view-only]   # allow password logins without asking
+nexus trusted [--remove <fingerprint>]   # list/remove trusted devices
+nexus log [N]              # recent connection activity
+nexus host            # headless host: prints ID/address + one-time code, asks y/N per connection
+nexus id              # this device's key fingerprint and addresses
+nexus doctor          # check screen, input and clipboard access on this computer
+nexus selftest [server] [--key <hex>] [--token <t>]   # test a server end to end
+nexus wake <MAC|name> [--via <name>] [--wait]   # Wake-on-LAN, here or through another computer
 ```
 
-### 2. Режим Хоста (Раздача экрана)
+Default port: **UDP 7710**. Allow it in the host's firewall; it is only needed for LAN and direct connections.
+
+### Connecting over the internet
+1. Run [nexus-server](https://github.com/a4ivi401/nexus-remote-server) on a machine with a public IP, with UDP 7700 and 7701 open.
+2. On both computers, open **Server**, enter its address and click **Save & connect**. Each computer shows its **ID**.
+3. Enter the other computer's ID and one-time code, then **Connect**. The session bar shows whether the path is **direct** or **via relay**.
+
+The server's key is pinned on first connect, or you can paste it from the server log. The server never sees session content and cannot log in to your computer.
+
+### Host permissions
+
+| OS | What to grant |
+|---|---|
+| macOS | System Settings → Privacy & Security → **Screen Recording** and **Accessibility** for `nexus` (or for the terminal it is started from) |
+| Windows | Nothing extra for normal apps. Controlling elevated (admin) windows, UAC prompts and the login screen needs the system service (not implemented yet). |
+
+## Testing a setup
+
+A step-by-step scenario for a server and two computers: [TESTING.md](TESTING.md) (in Russian).
+
+## Building
+
+Requires Rust 1.88+ and a C compiler (OpenH264 is compiled from source):
+
 ```bash
-# Обычный запуск хоста (при входящем подключении спросит подтверждение)
-nexus-remote-client host
-
-# Автоматический приём всех входящих запросов
-nexus-remote-client host --auto-accept
+cargo build --release -p nexus
+cargo test --workspace
+cargo run --release -p nexus-core --example loopback   # real-screen smoke test
+cargo run --release -p nexus-core --example keychain   # OS key store round trip
+scripts/package-macos.sh                               # .app + DMG in dist/
 ```
 
-### 3. Режим Клиента (Подключение к хосту)
-```bash
-# Подключение по 6-значному Session ID
-nexus-remote-client connect 849201
+Running two instances on one machine: `NEXUS_HOME=/tmp/nexus2 cargo run -p nexus`. The second instance picks a free port automatically.
+
+## Layout
+
+```
+crates/nexus-core      identity, TLS/QUIC node, host & viewer sessions, mDNS, WoL
+crates/nexus-capture   screen capture (ScreenCaptureKit / DXGI via xcap), test pattern
+crates/nexus-codec     H.264 encode/decode, HiDPI box downscaling
+crates/nexus-input     input injection (CGEvent / SendInput), HID keymap
+app/                   `nexus` binary: egui UI + CLI
 ```
 
----
+## Roadmap
 
-## 📦 Сборка и Упаковка
+- Windows service, for UAC prompts and the login screen
+- Signed and notarized installers
+- Hardware video codecs
+- File transfer
 
-### Локальная сборка
-```bash
-# Клонирование репозитория
-git clone https://github.com/a4ivi4/nexus-remote-client.git
-cd nexus-remote-client
-
-# Запуск тестов
-cargo test
-
-# Релизная компиляция
-cargo build --release
-```
-
-### Windows Installer (WiX MSI & Portable ZIP)
-Скрипт `scripts/build-msi.ps1` собирает:
-1. Автономный **Portable ZIP** (включает бинарник `nexus-remote-client.exe`, все DLL GStreamer и плагины).
-2. Полноценный **WiX v4 MSI инсталлятор** с системной регистрацией переменных окружения.
-
-```powershell
-pwsh .\scripts\build-msi.ps1
-```
-
----
-
-## 📄 Лицензия
-
-MIT © [Nexus Remote Team](https://github.com/a4ivi4)
+License: MIT OR Apache-2.0

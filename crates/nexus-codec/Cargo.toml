@@ -1,0 +1,13 @@
+[package]
+name = "nexus-codec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+tracing.workspace = true
+openh264 = "0.9.10"
+openh264-sys2 = { version = "0.9.10", default-features = false }

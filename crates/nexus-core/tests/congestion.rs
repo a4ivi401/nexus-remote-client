@@ -28,7 +28,7 @@ impl Injector for Null {
     }
 }
 
-/// A busy desktop: a third of the picture is changing noise (hard to
+/// A busy desktop: a seventh of the picture is changing noise (hard to
 /// compress), and the time is encoded as the grey level of the rest.
 struct Clock {
     epoch: Instant,
@@ -40,7 +40,7 @@ impl Capturer for Clock {
         let (w, h) = (640u32, 360u32);
         let level = (self.epoch.elapsed().as_millis() / TICK_MS % 200) as u8 + 25;
         let mut rgba = vec![level; (w * h * 4) as usize];
-        for b in &mut rgba[(w * 240 * 4) as usize..] {
+        for b in &mut rgba[(w * 310 * 4) as usize..] {
             self.rng ^= self.rng << 13;
             self.rng ^= self.rng >> 17;
             self.rng ^= self.rng << 5;

@@ -138,6 +138,9 @@ fn transport() -> Arc<TransportConfig> {
     t.datagram_receive_buffer_size(Some(256 * 1024));
     t.max_concurrent_uni_streams(16u32.into());
     t.max_concurrent_bidi_streams(4u32.into());
+    // Keep little unsent data queued: queued video is latency, and a blocked
+    // write is how the host notices congestion (see `rate`).
+    t.send_window(384 * 1024);
     // Video: allow a few MB in flight per stream / connection.
     t.stream_receive_window((8u32 * 1024 * 1024).into());
     t.receive_window((16u32 * 1024 * 1024).into());

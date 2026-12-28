@@ -24,6 +24,7 @@ directories = "6"
 bytes = "1"
 hostname = "0.4"
 keyring = "4.2"
+arboard = { version = "3.7", default-features = false }
 sha2 = "0.11"
 
 [dev-dependencies]

@@ -2,14 +2,25 @@
 
 A free, open-source remote desktop in the spirit of AnyDesk, built to be self-hosted. Written in Rust.
 
-> **Status: v0.3 rewrite, milestone M4.**
+> **Status: v0.4, macOS and Windows.**
 > - **LAN:** direct connections, no internet and no server needed.
 > - **Internet:** connect by 9-digit ID through your own [nexus-remote-server](https://github.com/a4ivi401/nexus-remote-server). Peers try a direct path with NAT hole punching first and fall back to the end-to-end-encrypted relay.
 
-## Features (M1)
+## Install
+
+Download the latest [release](https://github.com/a4ivi401/nexus-remote-client/releases):
+
+- **macOS 13+** (Intel and Apple silicon): open the `.dmg` and drag the app to Applications. The app is not notarized yet, so on the first start macOS blocks it: open System Settings → Privacy & Security and click **Open Anyway**.
+- **Windows 10/11 x64**: unpack the `.zip` and run `nexus.exe`. SmartScreen warns about an unsigned app: **More info → Run anyway**.
+
+Then run `nexus doctor` (on macOS: `"/Applications/Nexus Remote.app/Contents/MacOS/nexus" doctor`) to check permissions.
+
+## Features
 
 - **Remote control:** screen streamed as H.264 (OpenH264, built in) over QUIC; mouse and keyboard injected on the host. Keys are sent by physical position, so the host's keyboard layout applies.
 - **LAN without internet:** other computers running Nexus show up automatically (mDNS), or you connect by IP address. No server involved.
+- **Clipboard:** copied text is shared in both directions if the host allows it. Only what is copied *during* the session is sent, up to 512 KiB.
+- **Adapts to the network:** the host lowers the video bitrate when the connection can't keep up and raises it again later. The viewer picks the upper limit (*Low / Normal / High quality*).
 - **Wake-on-LAN:** the address book remembers a host's MAC address after the first session.
   - On the same network: **Wake** in the app, or `nexus wake <name|MAC>`.
   - From anywhere: pick **via…** — another of your computers in the target's network — and it sends the wake-up packet from inside that network. The internet server can't do this, it isn't on your LAN. After the wake-up, Nexus watches for the computer to come online and tells you.
@@ -40,6 +51,8 @@ nexus trusted [--remove <fingerprint>]   # list/remove trusted devices
 nexus log [N]              # recent connection activity
 nexus host            # headless host: prints ID/address + one-time code, asks y/N per connection
 nexus id              # this device's key fingerprint and addresses
+nexus doctor          # check screen, input and clipboard access on this computer
+nexus selftest [server] [--key <hex>] [--token <t>]   # test a server end to end
 nexus wake <MAC|name> [--via <name>] [--wait]   # Wake-on-LAN, here or through another computer
 ```
 
@@ -57,18 +70,18 @@ The server's key is pinned on first connect, or you can paste it from the server
 | OS | What to grant |
 |---|---|
 | macOS | System Settings → Privacy & Security → **Screen Recording** and **Accessibility** for `nexus` (or for the terminal it is started from) |
-| Windows | Nothing extra for normal apps. Controlling elevated (admin) windows, UAC prompts and the login screen needs the system service (planned for M5). |
+| Windows | Nothing extra for normal apps. Controlling elevated (admin) windows, UAC prompts and the login screen needs the system service (not implemented yet). |
 
 ## Building
 
-Requires Rust 1.85+ and a C compiler (OpenH264 is compiled from source). The protocol crate is expected at `../nexus-protocol`:
+Requires Rust 1.88+ and a C compiler (OpenH264 is compiled from source):
 
 ```bash
-git clone https://github.com/a4ivi401/nexus-protocol ../nexus-protocol
 cargo build --release -p nexus
 cargo test --workspace
 cargo run --release -p nexus-core --example loopback   # real-screen smoke test
 cargo run --release -p nexus-core --example keychain   # OS key store round trip
+scripts/package-macos.sh                               # .app + DMG in dist/
 ```
 
 Running two instances on one machine: `NEXUS_HOME=/tmp/nexus2 cargo run -p nexus`. The second instance picks a free port automatically.
@@ -85,6 +98,9 @@ app/                   `nexus` binary: egui UI + CLI
 
 ## Roadmap
 
-- M5: clipboard, adaptive bitrate, hardware codecs, Windows service (UAC / login screen), signed installers
+- Windows service, for UAC prompts and the login screen
+- Signed and notarized installers
+- Hardware video codecs
+- File transfer
 
 License: MIT OR Apache-2.0

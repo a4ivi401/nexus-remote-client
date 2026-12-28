@@ -2,9 +2,11 @@
 //! unattended password), then stream the screen and apply input.
 
 use crate::audit::{AuditEvent, AuditLog};
+use crate::clipboard::ClipboardSync;
 use crate::lockout::Lockout;
 use crate::media::{InjectCmd, MediaFactory, Pipeline, TaggedFrame, rect_of, spawn_injector};
 use crate::node::Node;
+use crate::rate::{RateController, VideoControl};
 use crate::tls;
 use anyhow::{Context, Result, anyhow, bail};
 use nexus_proto::auth::{ChannelBinding, HostAuth};
@@ -710,18 +712,23 @@ async fn run_session(
     });
 
     let epoch = Instant::now();
-    let keyframe = Arc::new(AtomicBool::new(true));
+    let ctl = Arc::new(VideoControl::new(
+        s.media.encoder.fps,
+        s.media.encoder.bitrate_kbps,
+    ));
+    let (fatal_tx, mut fatal_rx) = mpsc::unbounded_channel::<String>();
     let (frames_tx, frames_rx) = mpsc::channel::<TaggedFrame>(4);
     let mut pipeline = permissions.view.then(|| {
         Pipeline::start(
             &s.media,
             monitor,
-            keyframe.clone(),
+            ctl.clone(),
             frames_tx.clone(),
+            fatal_tx.clone(),
             epoch,
         )
     });
-    let video = tokio::spawn(video_sender(conn.clone(), frames_rx, keyframe.clone()));
+    let video = tokio::spawn(video_sender(conn.clone(), frames_rx, ctl.clone()));
 
     // Input: stream for keys/buttons, datagrams for motion.
     let inject = permissions
@@ -771,6 +778,26 @@ async fn run_session(
         }));
     }
 
+    let (clip_tx, mut clip_rx) = mpsc::unbounded_channel::<String>();
+    let clipboard = permissions.clipboard.then(|| {
+        let tx = clip_tx.clone();
+        ClipboardSync::start(s.media.clipboard.clone(), move |t| {
+            let _ = tx.send(t);
+        })
+    });
+
+    // Reading a frame is not cancel-safe, so it gets its own task.
+    let (msg_tx, mut msgs) = mpsc::channel(16);
+    tasks.push(tokio::spawn(async move {
+        loop {
+            let m = read_frame::<Control, _>(&mut ctl_rx, MAX_CONTROL).await;
+            let last = !matches!(m, Ok(Some(_)));
+            if msg_tx.send(m).await.is_err() || last {
+                return;
+            }
+        }
+    }));
+
     let reason = loop {
         tokio::select! {
             _ = s.kick.notified() => {
@@ -778,8 +805,27 @@ async fn run_session(
                 break "disconnected by host".to_string();
             }
             r = conn.closed() => break format!("connection closed: {r}"),
-            msg = read_frame::<Control, _>(&mut ctl_rx, MAX_CONTROL) => match msg {
-                Ok(Some(Control::RequestKeyframe)) => keyframe.store(true, Ordering::Relaxed),
+            Some(e) = fatal_rx.recv() => {
+                let _ = send(&mut ctl_tx, &Control::Disconnect { reason: e.clone() }).await;
+                let _ = ctl_tx.finish();
+                let _ = tokio::time::timeout(Duration::from_millis(500), ctl_tx.stopped()).await;
+                break e;
+            }
+            Some(text) = clip_rx.recv() => {
+                if let Err(e) = send(&mut ctl_tx, &Control::Clipboard { text }).await {
+                    break format!("control stream error: {e:#}");
+                }
+            }
+            Some(msg) = msgs.recv() => match msg {
+                Ok(Some(Control::RequestKeyframe)) => ctl.request_keyframe(),
+                Ok(Some(Control::SetQuality { max_fps, max_bitrate_kbps })) => {
+                    ctl.set_quality(max_fps, max_bitrate_kbps)
+                }
+                Ok(Some(Control::Clipboard { text })) => {
+                    if let Some(c) = &clipboard {
+                        c.set(text);
+                    }
+                }
                 Ok(Some(Control::SelectMonitor { index })) => {
                     if let Some(d) = displays.iter().find(|d| d.index == index) {
                         monitor = index;
@@ -788,13 +834,15 @@ async fn run_session(
                         }
                         if permissions.view {
                             drop(pipeline.take()); // stop old thread first
-                            pipeline = Some(Pipeline::start(&s.media, monitor, keyframe.clone(), frames_tx.clone(), epoch));
+                            pipeline = Some(Pipeline::start(&s.media, monitor, ctl.clone(), frames_tx.clone(), fatal_tx.clone(), epoch));
                         }
                     }
                 }
                 Ok(Some(Control::WakeRequest { mac, secure_on })) => {
                     let sent = wake(s, peer, permissions, mac, secure_on);
-                    send(&mut ctl_tx, &Control::WakeResult { mac, sent }).await?;
+                    if let Err(e) = send(&mut ctl_tx, &Control::WakeResult { mac, sent }).await {
+                        break format!("control stream error: {e:#}");
+                    }
                 }
                 Ok(Some(Control::Disconnect { reason })) => break format!("viewer disconnected: {}", sanitize_name(&reason)),
                 Ok(Some(other)) => tracing::debug!("ignoring {other:?}"),
@@ -817,8 +865,9 @@ async fn run_session(
 async fn video_sender(
     conn: Connection,
     mut rx: mpsc::Receiver<TaggedFrame>,
-    keyframe: Arc<AtomicBool>,
+    ctl: Arc<VideoControl>,
 ) {
+    let mut rate = RateController::new();
     let mut gop = 0u32;
     let mut seq = 0u32;
     let mut cur: Option<SendStream> = None;
@@ -844,7 +893,7 @@ async fn video_sender(
                 height: frame.height,
             };
             if write_frame(&mut st, &hdr, MAX_CONTROL).await.is_err() {
-                keyframe.store(true, Ordering::Relaxed);
+                ctl.request_keyframe();
                 continue;
             }
             cur = Some(st);
@@ -857,9 +906,11 @@ async fn video_sender(
             keyframe: frame.keyframe,
             data: frame.data,
         };
+        let started = Instant::now();
         if write_frame(st, &vf, MAX_VIDEO).await.is_err() {
             cur = None;
-            keyframe.store(true, Ordering::Relaxed);
+            ctl.request_keyframe();
         }
+        rate.sent(&ctl, started.elapsed(), Instant::now());
     }
 }

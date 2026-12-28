@@ -8,3 +8,4 @@ license.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 openh264 = "0.9.10"
+openh264-sys2 = { version = "0.9.10", default-features = false }

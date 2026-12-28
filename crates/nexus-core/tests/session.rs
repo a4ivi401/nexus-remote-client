@@ -30,6 +30,7 @@ fn media(log: Log) -> MediaFactory {
         displays: Arc::new(|| Ok(vec![TestPattern::display()])),
         capturer: Arc::new(|_| Ok(Box::new(TestPattern::new(320, 240, 30)) as Box<dyn Capturer>)),
         injector: Arc::new(move || Ok(Box::new(Recorder(log.clone())) as Box<dyn Injector>)),
+        clipboard: nexus_core::clipboard::MemoryClipboard::default().factory(),
         encoder: EncoderSettings {
             max_width: 1920,
             max_height: 1200,
@@ -249,4 +250,84 @@ async fn rejected_by_user() {
         "{:?}",
         r.err()
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clipboard_needs_permission_and_skips_old_content() {
+    use nexus_core::clipboard::MemoryClipboard;
+    for granted in [true, false] {
+        let (hclip, vclip) = (MemoryClipboard::default(), MemoryClipboard::default());
+        hclip.copy("copied before the session");
+        let host_node = node();
+        let mut policy = HostPolicy::new("h");
+        policy.require_consent = false;
+        policy.auto_permissions = Permissions {
+            clipboard: granted,
+            ..Permissions::FULL
+        };
+        let mut m = media(Arc::default());
+        m.clipboard = hclip.factory();
+        let (host, _ev) = start_host(host_node.clone(), policy, m, true);
+        let p = ConnectParams {
+            route: Route::Direct(addr(&host_node)),
+            expected: None,
+            code: host.code().to_string(),
+            my_name: "v".into(),
+        };
+        let s = connect(&node(), p, Arc::new(|| {})).await.expect("connect");
+        s.share_clipboard(Some(vclip.factory()));
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        assert_eq!(vclip.text(), "", "old content must stay private");
+
+        vclip.copy("from viewer");
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let want = if granted {
+            "from viewer"
+        } else {
+            "copied before the session"
+        };
+        assert_eq!(hclip.text(), want);
+
+        hclip.copy("from host");
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let want = if granted { "from host" } else { "from viewer" };
+        assert_eq!(vclip.text(), want);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn capture_recovers_after_an_error() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    /// Works for a few frames, then fails like a display going away.
+    struct Flaky(TestPattern, u32);
+    impl Capturer for Flaky {
+        fn next_frame(&mut self, t: Duration) -> anyhow::Result<Option<nexus_capture::Frame>> {
+            self.1 += 1;
+            anyhow::ensure!(self.1 < 5, "display lost");
+            self.0.next_frame(t)
+        }
+    }
+    let opened = Arc::new(AtomicU32::new(0));
+    let o = opened.clone();
+    let host_node = node();
+    let mut policy = HostPolicy::new("h");
+    policy.require_consent = false;
+    policy.auto_permissions = Permissions::VIEW_ONLY;
+    let mut m = media(Arc::default());
+    m.capturer = Arc::new(move |_| {
+        o.fetch_add(1, Ordering::Relaxed);
+        Ok(Box::new(Flaky(TestPattern::new(320, 240, 30), 0)) as Box<dyn Capturer>)
+    });
+    let (host, _ev) = start_host(host_node.clone(), policy, m, true);
+    let p = ConnectParams {
+        route: Route::Direct(addr(&host_node)),
+        expected: None,
+        code: host.code().to_string(),
+        my_name: "v".into(),
+    };
+    let s = connect(&node(), p, Arc::new(|| {})).await.expect("connect");
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(opened.load(Ordering::Relaxed) >= 3, "capture is reopened");
+    assert!(s.frame.lock().unwrap().generation >= 8, "video continues");
+    assert!(!s.is_closed());
 }

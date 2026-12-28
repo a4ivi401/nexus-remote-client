@@ -36,6 +36,7 @@ fn relay_host() -> Relay {
         displays: Arc::new(|| Ok(vec![TestPattern::display()])),
         capturer: Arc::new(|_| Ok(Box::new(TestPattern::new(320, 240, 15)) as Box<dyn Capturer>)),
         injector: Arc::new(|| Ok(Box::new(Null) as Box<dyn Injector>)),
+        clipboard: nexus_core::clipboard::MemoryClipboard::default().factory(),
         encoder: EncoderSettings::default(),
     };
     let mut policy = HostPolicy::new("lan-relay");

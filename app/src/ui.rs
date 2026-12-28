@@ -6,7 +6,8 @@ use anyhow::Result;
 use eframe::egui::{
     self, Color32, Event, Pos2, Rect, RichText, Sense, TextureHandle, TextureOptions, Vec2,
 };
-use nexus_core::config::{BookEntry, Config, HostProfile, PASSWORD_SECRET};
+use nexus_core::clipboard;
+use nexus_core::config::{BookEntry, Config, HostProfile, PASSWORD_SECRET, Quality};
 use nexus_core::discovery::Discovery;
 use nexus_core::host::{
     ConsentRequest, HostEvent, HostHandle, HostPolicy, PeerSummary, Via, start_host,
@@ -88,6 +89,7 @@ struct App {
 
     consent: Option<ConsentRequest>,
     consent_control: bool,
+    consent_clipboard: bool,
     consent_remember: bool,
     consent_wake: bool,
     wake_tx: mpsc::UnboundedSender<String>,
@@ -190,6 +192,7 @@ impl App {
             show_server,
             consent: None,
             consent_control: true,
+            consent_clipboard: true,
             consent_remember: false,
             consent_wake: false,
             wake_tx,
@@ -229,6 +232,7 @@ impl App {
                         egui::UserAttentionType::Critical,
                     ));
                     self.consent_control = true;
+                    self.consent_clipboard = true;
                     self.consent_remember = false;
                     self.consent_wake = false;
                     self.consent = Some(req);
@@ -300,6 +304,13 @@ impl App {
                         wake_via: prev.as_ref().and_then(|p| p.wake_via.clone()),
                     });
                     let _ = self.cfg.save(&self.dir);
+                    if self.cfg.share_clipboard {
+                        s.share_clipboard(Some(clipboard::os()));
+                    }
+                    if self.cfg.quality != Quality::Normal {
+                        let (fps, kbps) = self.cfg.quality.limits();
+                        s.set_quality(fps, kbps);
+                    }
                     self.viewer = Some(ViewerUi {
                         s,
                         tex: None,
@@ -830,6 +841,9 @@ impl App {
                     c |= ui.checkbox(&mut d.permissions.view, "view").changed();
                     c |= ui.checkbox(&mut d.permissions.control, "control").changed();
                     c |= ui
+                        .checkbox(&mut d.permissions.clipboard, "clipboard")
+                        .changed();
+                    c |= ui
                         .checkbox(&mut d.permissions.wake, "wake others")
                         .on_hover_text(
                             "May ask this computer to send Wake-on-LAN packets into its network",
@@ -917,6 +931,11 @@ impl App {
                 "Allow control of mouse and keyboard",
             );
             ui.checkbox(
+                &mut self.consent_clipboard,
+                "Share the clipboard (text) in both directions",
+            )
+            .on_hover_text("Only what is copied during the session is shared");
+            ui.checkbox(
                 &mut self.consent_wake,
                 "Allow it to wake other computers on this network",
             )
@@ -945,19 +964,12 @@ impl App {
         if let Some(ok) = decision {
             let req = self.consent.take().unwrap();
             if ok {
-                let p = if self.consent_control {
-                    Permissions {
-                        view: true,
-                        control: true,
-                        clipboard: false,
-                        files: false,
-                        wake: self.consent_wake,
-                    }
-                } else {
-                    Permissions {
-                        wake: self.consent_wake,
-                        ..Permissions::VIEW_ONLY
-                    }
+                let p = Permissions {
+                    view: true,
+                    control: self.consent_control,
+                    clipboard: self.consent_clipboard,
+                    files: false,
+                    wake: self.consent_wake,
                 };
                 if self.consent_remember {
                     req.allow_and_trust(p)
@@ -974,6 +986,7 @@ impl App {
         let ctx = ui.ctx().clone();
         let v = self.viewer.as_mut().unwrap();
         let mut disconnect = false;
+        let mut save = false;
 
         egui::Panel::top("viewer_bar").show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -1013,6 +1026,34 @@ impl App {
                         v.monitor = sel;
                         v.s.send(ViewerCmd::Control(Control::SelectMonitor { index: sel }));
                     }
+                }
+                let q = &mut self.cfg.quality;
+                let before = *q;
+                egui::ComboBox::from_id_salt("quality")
+                    .selected_text(format!("{q:?} quality"))
+                    .show_ui(ui, |ui| {
+                        for o in [Quality::Low, Quality::Normal, Quality::High] {
+                            let (fps, kbps) = o.limits();
+                            ui.selectable_value(q, o, format!("{o:?}"))
+                                .on_hover_text(format!(
+                                    "up to {fps} fps, {:.1} Mbit/s; adapts to the network",
+                                    kbps as f32 / 1000.0
+                                ));
+                        }
+                    });
+                if *q != before {
+                    let (fps, kbps) = q.limits();
+                    v.s.set_quality(fps, kbps);
+                    save = true;
+                }
+                if v.s.permissions.clipboard
+                    && ui
+                        .checkbox(&mut self.cfg.share_clipboard, "Clipboard")
+                        .on_hover_text("Share copied text in both directions")
+                        .changed()
+                {
+                    v.s.share_clipboard(self.cfg.share_clipboard.then(clipboard::os));
+                    save = true;
                 }
                 if let Some(mac) = v.s.host.macs.first() {
                     ui.label(RichText::new(format!("MAC {mac}")).weak());
@@ -1064,6 +1105,9 @@ impl App {
             }
         });
 
+        if save {
+            let _ = self.cfg.save(&self.dir);
+        }
         if disconnect {
             self.viewer = None; // Drop sends Disconnect.
         }

@@ -1,5 +1,6 @@
 //! Viewer side: connect, authenticate the host, receive video, send input.
 
+use crate::clipboard::{ClipboardFn, ClipboardSync};
 use crate::node::Node;
 use crate::rendezvous::{RdvClient, bind_relay, punch};
 use crate::tls;
@@ -147,11 +148,35 @@ pub struct ViewerSession {
     pub closed: Arc<Mutex<Option<String>>>,
     /// Replies to `WakeRequest`, oldest first.
     pub wake_results: Arc<Mutex<Vec<(nexus_proto::wol::MacAddr, bool)>>>,
+    clipboard: ClipSlot,
     cmd: mpsc::UnboundedSender<ViewerCmd>,
     conn: Connection,
 }
 
+/// Set while clipboard sharing is on.
+type ClipSlot = Arc<Mutex<Option<ClipboardSync>>>;
+
 impl ViewerSession {
+    /// Turn clipboard sharing on (with a backend) or off. Does nothing if
+    /// the host did not grant it.
+    pub fn share_clipboard(&self, backend: Option<Arc<ClipboardFn>>) {
+        let sync = backend.filter(|_| self.permissions.clipboard).map(|f| {
+            let cmd = self.cmd.clone();
+            ClipboardSync::start(f, move |text| {
+                let _ = cmd.send(ViewerCmd::Control(Control::Clipboard { text }));
+            })
+        });
+        *self.clipboard.lock().unwrap() = sync;
+    }
+
+    /// Upper limits for the video; the host adapts below them.
+    pub fn set_quality(&self, max_fps: u8, max_bitrate_kbps: u32) {
+        self.send(ViewerCmd::Control(Control::SetQuality {
+            max_fps,
+            max_bitrate_kbps,
+        }));
+    }
+
     pub fn send(&self, c: ViewerCmd) {
         let _ = self.cmd.send(c);
     }
@@ -167,6 +192,7 @@ impl ViewerSession {
 
 impl Drop for ViewerSession {
     fn drop(&mut self) {
+        *self.clipboard.lock().unwrap() = None;
         let _ = self.cmd.send(ViewerCmd::Disconnect);
     }
 }
@@ -333,10 +359,16 @@ pub async fn connect(
     let frame = Arc::new(Mutex::new(FrameSlot::default()));
     let closed = Arc::new(Mutex::new(None));
     let wake_results: Arc<Mutex<Vec<(nexus_proto::wol::MacAddr, bool)>>> = Arc::default();
+    let clipboard: ClipSlot = Arc::default();
     let (cmd, cmd_rx) = mpsc::unbounded_channel();
 
     tokio::spawn(command_loop(conn.clone(), tx, input, cmd_rx));
-    tokio::spawn(control_reader(rx, closed.clone(), wake_results.clone()));
+    tokio::spawn(control_reader(
+        rx,
+        closed.clone(),
+        wake_results.clone(),
+        clipboard.clone(),
+    ));
     tokio::spawn(video_receiver(
         conn.clone(),
         frame.clone(),
@@ -365,6 +397,7 @@ pub async fn connect(
         frame,
         closed,
         wake_results,
+        clipboard,
         cmd,
         conn,
     })
@@ -422,6 +455,7 @@ async fn control_reader(
     mut rx: RecvStream,
     closed: Arc<Mutex<Option<String>>>,
     wake_results: Arc<Mutex<Vec<(nexus_proto::wol::MacAddr, bool)>>>,
+    clipboard: ClipSlot,
 ) {
     loop {
         match read_frame::<Control, _>(&mut rx, MAX_CONTROL).await {
@@ -432,6 +466,11 @@ async fn control_reader(
             Ok(Some(Control::WakeResult { mac, sent })) => {
                 tracing::info!("wake {mac}: sent={sent}");
                 wake_results.lock().unwrap().push((mac, sent));
+            }
+            Ok(Some(Control::Clipboard { text })) => {
+                if let Some(c) = &*clipboard.lock().unwrap() {
+                    c.set(text);
+                }
             }
             Ok(Some(other)) => tracing::debug!("host: {other:?}"),
             Ok(None) | Err(_) => return,

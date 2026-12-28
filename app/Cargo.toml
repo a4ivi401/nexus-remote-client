@@ -17,4 +17,10 @@ tokio.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4.6", features = ["derive"] }
 rpassword = "7"
-eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts"] }
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_System_Console"] }
+
+[dependencies.eframe]
+version = "0.37.0"
+default-features = false
+features = ["glow", "default_fonts"]

@@ -25,6 +25,30 @@ pub struct Config {
     /// Viewer devices this host trusts.
     pub trusted: Vec<crate::host::TrustedDevice>,
     pub address_book: Vec<BookEntry>,
+    /// Viewer: share the clipboard when the host allows it.
+    pub share_clipboard: bool,
+    /// Viewer: video limits.
+    pub quality: Quality,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Quality {
+    Low,
+    #[default]
+    Normal,
+    High,
+}
+
+impl Quality {
+    /// (frames per second, kbit/s)
+    pub fn limits(self) -> (u8, u32) {
+        match self {
+            Self::Low => (15, 1_500),
+            Self::Normal => (30, 6_000),
+            Self::High => (60, 16_000),
+        }
+    }
 }
 
 impl Config {
@@ -105,6 +129,8 @@ impl Default for Config {
             unattended_control: true,
             trusted: Vec::new(),
             address_book: Vec::new(),
+            share_clipboard: true,
+            quality: Quality::Normal,
         }
     }
 }
@@ -161,6 +187,7 @@ impl Config {
             Permissions {
                 view: true,
                 control: true,
+                clipboard: true,
                 wake: true,
                 ..Default::default()
             }

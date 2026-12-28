@@ -1,6 +1,8 @@
 //! Host-side media: capture → encode thread, and the input injection thread.
 
-use anyhow::Result;
+use crate::clipboard::{self, ClipboardFn};
+use crate::rate::VideoControl;
+use anyhow::{Result, bail};
 use nexus_capture::{Capturer, DisplayInfo};
 use nexus_codec::{EncodedFrame, EncoderSettings, VideoEncoder};
 use nexus_input::{Injector, Rect};
@@ -20,6 +22,7 @@ pub struct MediaFactory {
     pub displays: Arc<DisplaysFn>,
     pub capturer: Arc<CapturerFn>,
     pub injector: Arc<InjectorFn>,
+    pub clipboard: Arc<ClipboardFn>,
     pub encoder: EncoderSettings,
 }
 
@@ -31,6 +34,7 @@ impl MediaFactory {
             injector: Arc::new(|| {
                 Ok(Box::new(nexus_input::OsInjector::new()?) as Box<dyn Injector>)
             }),
+            clipboard: clipboard::os(),
             encoder: EncoderSettings::default(),
         }
     }
@@ -42,6 +46,9 @@ pub struct TaggedFrame {
     pub pts_us: u64,
 }
 
+/// Give up when no picture could be captured for this long.
+const CAPTURE_GIVE_UP: Duration = Duration::from_secs(30);
+
 /// A running capture+encode thread. Stops when dropped.
 pub struct Pipeline {
     stop: Arc<AtomicBool>,
@@ -51,8 +58,9 @@ impl Pipeline {
     pub fn start(
         factory: &MediaFactory,
         monitor: u8,
-        keyframe: Arc<AtomicBool>,
+        ctl: Arc<VideoControl>,
         tx: mpsc::Sender<TaggedFrame>,
+        fatal: mpsc::UnboundedSender<String>,
         epoch: Instant,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
@@ -60,8 +68,20 @@ impl Pipeline {
         std::thread::Builder::new()
             .name(format!("capture-{monitor}"))
             .spawn(move || {
-                if let Err(e) = run(&f, monitor, &s, &keyframe, &tx, epoch) {
-                    tracing::error!("capture pipeline stopped: {e:#}");
+                // Capture breaks for a while when the display changes, sleeps
+                // or shows a secure desktop: reopen it instead of freezing.
+                let mut last_ok = Instant::now();
+                while let Err(e) = run(&f, monitor, &s, &ctl, &tx, epoch, &mut last_ok) {
+                    if s.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if last_ok.elapsed() > CAPTURE_GIVE_UP {
+                        tracing::error!("screen capture stopped: {e:#}");
+                        let _ = fatal.send(format!("screen capture failed: {e:#}"));
+                        break;
+                    }
+                    tracing::warn!("screen capture interrupted, retrying: {e:#}");
+                    std::thread::sleep(Duration::from_millis(500));
                 }
             })
             .expect("spawning capture thread");
@@ -79,15 +99,16 @@ fn run(
     f: &MediaFactory,
     monitor: u8,
     stop: &AtomicBool,
-    keyframe: &AtomicBool,
+    ctl: &VideoControl,
     tx: &mpsc::Sender<TaggedFrame>,
     epoch: Instant,
+    last_ok: &mut Instant,
 ) -> Result<()> {
     let mut cap = (f.capturer)(monitor)?;
     let mut enc = VideoEncoder::new(f.encoder);
-    let interval = Duration::from_secs(1) / f.encoder.fps.max(1);
     let mut last = None;
     let mut force = true;
+    let opened = Instant::now();
     let mut next_at = Instant::now();
 
     while !stop.load(Ordering::Relaxed) {
@@ -98,7 +119,12 @@ fn run(
             }
             None => false,
         };
-        if keyframe.swap(false, Ordering::Relaxed) {
+        if last.is_some() {
+            *last_ok = Instant::now();
+        } else if opened.elapsed() > Duration::from_secs(10) {
+            bail!("no picture from the screen (is the screen recording permission granted?)");
+        }
+        if ctl.keyframe.swap(false, Ordering::Relaxed) {
             force = true;
         }
         if !changed && !force {
@@ -111,7 +137,10 @@ fn run(
         if now < next_at {
             std::thread::sleep(next_at - now);
         }
-        next_at = Instant::now() + interval;
+        let fps = ctl.fps.load(Ordering::Relaxed).max(1);
+        next_at = Instant::now() + Duration::from_secs(1) / fps;
+        enc.set_fps(fps);
+        enc.set_bitrate_kbps(ctl.kbps.load(Ordering::Relaxed));
 
         let pts_us = epoch.elapsed().as_micros() as u64;
         if let Some(frame) = enc.encode(&fr.rgba, fr.width, fr.height, force)? {
@@ -158,7 +187,8 @@ pub fn spawn_injector(factory: &MediaFactory, target: Rect) -> std::sync::mpsc::
                     InjectCmd::SetTarget(r) => target = r,
                     InjectCmd::Event(ev) => {
                         if let Err(e) = inj.apply(&ev, target) {
-                            tracing::warn!("injecting {ev:?}: {e:#}");
+                            // Never log the event: it may be part of a password.
+                            tracing::warn!("input injection failed: {e:#}");
                         }
                     }
                 }

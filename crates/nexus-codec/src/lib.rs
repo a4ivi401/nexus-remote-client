@@ -2,7 +2,7 @@
 //!
 //! The encoder downsizes large (HiDPI) screens with an integer box filter,
 //! which keeps text legible, and produces Annex-B access units.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 use anyhow::{Context, Result};
 use openh264::OpenH264API;
@@ -12,6 +12,7 @@ use openh264::encoder::{
     UsageType,
 };
 use openh264::formats::{RgbaSliceU8, YUVBuffer, YUVSource};
+use openh264_sys2::{ENCODER_OPTION_BITRATE, SBitrateInfo, SPATIAL_LAYER_ALL};
 
 #[derive(Clone, Copy, Debug)]
 pub struct EncoderSettings {
@@ -132,9 +133,38 @@ impl VideoEncoder {
         }))
     }
 
+    /// Change the target bitrate of the running stream (no keyframe).
     pub fn set_bitrate_kbps(&mut self, kbps: u32) {
+        if kbps == self.settings.bitrate_kbps {
+            return;
+        }
         self.settings.bitrate_kbps = kbps;
-        self.enc = None; // recreated (with a keyframe) on next frame
+        let Some((enc, _, _)) = &mut self.enc else {
+            return;
+        };
+        let mut info = SBitrateInfo {
+            iLayer: SPATIAL_LAYER_ALL,
+            iBitrate: kbps.saturating_mul(1000).min(i32::MAX as u32) as i32,
+        };
+        // SAFETY: the encoder is alive, and ENCODER_OPTION_BITRATE takes a
+        // pointer to SBitrateInfo that is only read during the call.
+        #[allow(unsafe_code)]
+        let rc = unsafe {
+            enc.raw_api()
+                .set_option(ENCODER_OPTION_BITRATE, (&raw mut info).cast())
+        };
+        if rc != 0 {
+            tracing::debug!("live bitrate change refused ({rc}); restarting the encoder");
+            self.enc = None; // recreated (with a keyframe) on next frame
+        }
+    }
+
+    /// Change the frame rate the encoder budgets for (restarts the stream).
+    pub fn set_fps(&mut self, fps: u32) {
+        if fps != self.settings.fps {
+            self.settings.fps = fps;
+            self.enc = None;
+        }
     }
 }
 
@@ -222,6 +252,39 @@ mod tests {
         assert_eq!(e.output_size(2880, 1800), (1440, 900, 2));
         assert_eq!(e.output_size(5120, 2880), (1706, 960, 3));
         assert_eq!(e.output_size(1367, 769), (1366, 768, 1));
+    }
+
+    #[test]
+    fn live_bitrate_change() {
+        // Noise is incompressible, so the size follows the target bitrate.
+        let mut x = 1u32;
+        let mut noise = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    x as u8
+                })
+                .collect()
+        };
+        let (w, h) = (640, 360);
+        let mut enc = VideoEncoder::new(EncoderSettings::default());
+        let mut run = |enc: &mut VideoEncoder| {
+            let mut bytes = 0;
+            for _ in 0..30 {
+                let px = noise((w * h * 4) as usize);
+                if let Some(f) = enc.encode(&px, w, h, false).unwrap() {
+                    bytes += f.data.len();
+                }
+            }
+            bytes
+        };
+        let high = run(&mut enc);
+        enc.set_bitrate_kbps(500);
+        assert!(enc.enc.is_some(), "must not restart the encoder");
+        let low = run(&mut enc);
+        assert!(low * 2 < high, "{low} vs {high}");
     }
 
     #[test]

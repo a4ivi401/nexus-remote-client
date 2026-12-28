@@ -1,5 +1,6 @@
 //! Nexus Remote — desktop app and CLI.
 
+mod doctor;
 mod keymap;
 mod ui;
 
@@ -83,6 +84,32 @@ enum Cmd {
         #[arg(default_value_t = 20)]
         n: usize,
     },
+    /// Check this computer: screen, input and clipboard access, network.
+    Doctor,
+    /// Test a server end to end from this computer: registration, direct
+    /// connection, relay, video, input and clipboard with synthetic data.
+    Selftest {
+        /// `host[:port]`; default: the configured server
+        server: Option<String>,
+        #[arg(long)]
+        key: Option<String>,
+        #[arg(long)]
+        token: Option<String>,
+    },
+}
+
+/// Started by double click, Windows gives us a console window of our own:
+/// close it. A console shared with a shell stays.
+#[cfg(windows)]
+fn hide_own_console() {
+    use windows::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+    let mut pids = [0u32; 2];
+    // SAFETY: plain Win32 calls; the buffer outlives the call.
+    unsafe {
+        if GetConsoleProcessList(&mut pids) == 1 {
+            let _ = FreeConsole();
+        }
+    }
 }
 
 fn main() -> Result<()> {
@@ -274,7 +301,34 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some(Cmd::Host { yes }) => rt.block_on(headless_host(identity, cfg, yes, profile)),
+        Some(Cmd::Doctor) => rt.block_on(doctor::run(&cfg, &profile)),
+        Some(Cmd::Selftest { server, key, token }) => {
+            let mut cfg = cfg;
+            if let Some(s) = server {
+                if s.trim() != cfg.server {
+                    cfg.server_key.clear();
+                    cfg.server_token.clear();
+                }
+                cfg.server = s;
+            }
+            if let Some(k) = key {
+                anyhow::ensure!(
+                    nexus_proto::identity::Fingerprint::from_hex(&k.to_lowercase()).is_some(),
+                    "key must be 64 hex characters"
+                );
+                cfg.server_key = k.to_lowercase();
+            }
+            if let Some(t) = token {
+                cfg.server_token = t;
+            }
+            let rc = cfg
+                .rdv()
+                .context("no server given: nexus selftest <host>")?;
+            rt.block_on(doctor::selftest(rc, &dir))
+        }
         None => {
+            #[cfg(windows)]
+            hide_own_console();
             let node = Arc::new(Node::bind(identity, cfg.p2p_port)?);
             ui::run(rt.handle().clone(), dir, cfg, node, profile)
         }

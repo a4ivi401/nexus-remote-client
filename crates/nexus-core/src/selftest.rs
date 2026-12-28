@@ -195,8 +195,10 @@ pub async fn run(server: RdvConfig, keys: Option<&Path>, mut report: impl FnMut(
             let fps = (count() - n0) as f64 / t0.elapsed().as_secs_f64();
             step(
                 "video over the relay",
-                if fps >= 10.0 {
+                if fps >= 15.0 {
                     Ok(format!("{fps:.0} fps"))
+                } else if fps >= 3.0 {
+                    Ok(format!("{fps:.0} fps — slow network or computer"))
                 } else {
                     Err(anyhow!("only {fps:.1} fps"))
                 },

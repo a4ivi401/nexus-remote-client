@@ -15,6 +15,7 @@ use anyhow::{Result, anyhow, ensure};
 use nexus_capture::{Capturer, TestPattern};
 use nexus_codec::EncoderSettings;
 use nexus_input::{Injector, Rect};
+use nexus_proto::identity::DeviceId;
 use nexus_proto::p2p::{Input, Permissions};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -48,6 +49,21 @@ async fn until(secs: u64, f: impl Fn() -> bool) -> bool {
     f()
 }
 
+/// Wait for the first registration attempt to succeed or fail (a normal
+/// client keeps retrying, which would hide the reason).
+async fn registered(c: &RdvClient) -> Result<DeviceId> {
+    let mut w = c.watch();
+    let done = w.wait_for(|s| matches!(s, RdvStatus::Online { .. } | RdvStatus::Error(_)));
+    match &*tokio::time::timeout(Duration::from_secs(15), done)
+        .await
+        .map_err(|_| anyhow!("timed out"))??
+    {
+        RdvStatus::Online { device_id, .. } => Ok(*device_id),
+        RdvStatus::Error(e) => Err(anyhow!("{e}")),
+        _ => unreachable!(),
+    }
+}
+
 /// Run all checks; `report` is called after each one. Returns whether all
 /// passed. Device keys are kept in `keys`, so repeated runs reuse the same
 /// two IDs instead of filling up the server's registry.
@@ -74,8 +90,8 @@ pub async fn run(server: RdvConfig, keys: Option<&Path>, mut report: impl FnMut(
         let v = Arc::new(Node::bind(ident("selftest-viewer.key")?, 0)?);
         let hr = RdvClient::start(h.clone(), server.clone());
         let vr = RdvClient::start(v.clone(), server);
-        let id = hr.online(Duration::from_secs(12)).await?;
-        vr.online(Duration::from_secs(12)).await?;
+        let id = registered(&hr).await?;
+        registered(&vr).await?;
         anyhow::Ok((h, v, hr, vr, id))
     }
     .await;

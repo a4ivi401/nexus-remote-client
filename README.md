@@ -72,6 +72,10 @@ The server's key is pinned on first connect, or you can paste it from the server
 | macOS | System Settings → Privacy & Security → **Screen Recording** and **Accessibility** for `nexus` (or for the terminal it is started from) |
 | Windows | Nothing extra for normal apps. Controlling elevated (admin) windows, UAC prompts and the login screen needs the system service (not implemented yet). |
 
+## Testing a setup
+
+A step-by-step scenario for a server and two computers: [TESTING.md](TESTING.md) (in Russian).
+
 ## Building
 
 Requires Rust 1.88+ and a C compiler (OpenH264 is compiled from source):

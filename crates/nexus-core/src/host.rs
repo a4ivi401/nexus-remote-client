@@ -6,7 +6,7 @@ use crate::clipboard::ClipboardSync;
 use crate::lockout::Lockout;
 use crate::media::{InjectCmd, MediaFactory, Pipeline, TaggedFrame, rect_of, spawn_injector};
 use crate::node::Node;
-use crate::rate::{RateController, VideoControl};
+use crate::rate::{RateController, VideoControl, send_window};
 use crate::tls;
 use anyhow::{Context, Result, anyhow, bail};
 use nexus_proto::auth::{ChannelBinding, HostAuth};
@@ -717,7 +717,7 @@ async fn run_session(
         s.media.encoder.bitrate_kbps,
     ));
     let (fatal_tx, mut fatal_rx) = mpsc::unbounded_channel::<String>();
-    let (frames_tx, frames_rx) = mpsc::channel::<TaggedFrame>(4);
+    let (frames_tx, frames_rx) = mpsc::channel::<TaggedFrame>(1);
     let mut pipeline = permissions.view.then(|| {
         Pipeline::start(
             &s.media,
@@ -860,8 +860,8 @@ async fn run_session(
     Ok(reason)
 }
 
-/// One QUIC uni stream per GOP; a new keyframe resets the previous stream so
-/// stale frames are never delivered.
+/// One QUIC uni stream per GOP. The viewer drops what is left of an older GOP
+/// once a newer one arrives.
 async fn video_sender(
     conn: Connection,
     mut rx: mpsc::Receiver<TaggedFrame>,
@@ -879,7 +879,7 @@ async fn video_sender(
     {
         if frame.keyframe {
             if let Some(mut old) = cur.take() {
-                let _ = old.reset(0u32.into());
+                let _ = old.finish();
             }
             gop = gop.wrapping_add(1);
             let Ok(mut st) = conn.open_uni().await else {
@@ -906,6 +906,7 @@ async fn video_sender(
             keyframe: frame.keyframe,
             data: frame.data,
         };
+        conn.set_send_window(send_window(ctl.kbps.load(Ordering::Relaxed), conn.rtt()));
         let started = Instant::now();
         if write_frame(st, &vf, MAX_VIDEO).await.is_err() {
             cur = None;

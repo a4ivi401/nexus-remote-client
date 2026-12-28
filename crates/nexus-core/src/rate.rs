@@ -1,7 +1,7 @@
 //! Video rate control: what the viewer asked for, and what the network can
 //! currently carry.
 //!
-//! The QUIC send window is small (see `node::transport`), so writing a frame
+//! The QUIC send window is kept small ([`send_window`]), so writing a frame
 //! blocks as soon as the network falls behind. The time a write takes is
 //! therefore a direct congestion signal, and little stale video is queued.
 
@@ -16,6 +16,14 @@ pub const MAX_FPS: u32 = 60;
 const SLOW: Duration = Duration::from_millis(120);
 const BACKOFF_EVERY: Duration = Duration::from_millis(500);
 const GROW_AFTER: Duration = Duration::from_secs(3);
+
+/// How much sent-but-unacknowledged data to allow: what the target bitrate
+/// needs for one round trip, plus about 150 ms of queue.
+pub fn send_window(kbps: u32, rtt: Duration) -> u64 {
+    let bytes_per_sec = kbps as f64 * 1000.0 / 8.0;
+    let secs = rtt.as_secs_f64() + 0.15;
+    ((bytes_per_sec * secs) as u64).clamp(48 * 1024, 2 * 1024 * 1024)
+}
 
 /// Settings shared between the session, the encoder thread and the sender.
 pub struct VideoControl {

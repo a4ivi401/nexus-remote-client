@@ -27,7 +27,11 @@ fn screen() -> Result<String> {
     let end = Instant::now() + Duration::from_secs(6);
     while Instant::now() < end {
         if let Some(f) = cap.next_frame(Duration::from_millis(200))? {
-            let lit = f.rgba.chunks_exact(4).any(|p| p[..3] != [0, 0, 0]);
+            let lit = f
+                .rgba
+                .iter()
+                .enumerate()
+                .any(|(i, b)| i % 4 != 3 && *b != 0);
             ensure!(
                 lit,
                 "the picture is completely black (screen locked or asleep?)"

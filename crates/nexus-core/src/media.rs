@@ -111,14 +111,15 @@ fn run(
     let opened = Instant::now();
     let mut next_at = Instant::now();
 
+    // The newest picture has not been sent yet.
+    let mut pending = false;
+
     while !stop.load(Ordering::Relaxed) {
-        let changed = match cap.next_frame(Duration::from_millis(100))? {
-            Some(fr) => {
-                last = Some(fr);
-                true
-            }
-            None => false,
-        };
+        let wait = Duration::from_millis(if pending { 5 } else { 100 });
+        if let Some(fr) = cap.next_frame(wait)? {
+            last = Some(fr);
+            pending = true;
+        }
         if last.is_some() {
             *last_ok = Instant::now();
         } else if opened.elapsed() > Duration::from_secs(10) {
@@ -127,10 +128,21 @@ fn run(
         if ctl.keyframe.swap(false, Ordering::Relaxed) {
             force = true;
         }
-        if !changed && !force {
+        if !pending && !force {
             continue;
         }
         let Some(fr) = &last else { continue };
+        // Encode only what can be sent. While the network is busy, newer
+        // captures replace older ones; no encoded frame is ever thrown away,
+        // so the stream never has to restart with a (large) keyframe.
+        let slot = match tx.try_reserve() {
+            Ok(s) => s,
+            Err(mpsc::error::TrySendError::Full(())) => {
+                pending = true;
+                continue;
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => break,
+        };
 
         // Pace to the target frame rate; newer captures replace older ones.
         let now = Instant::now();
@@ -145,17 +157,16 @@ fn run(
         let pts_us = epoch.elapsed().as_micros() as u64;
         if let Some(frame) = enc.encode(&fr.rgba, fr.width, fr.height, force)? {
             force = false;
-            match tx.try_send(TaggedFrame {
+            pending = false;
+            slot.send(TaggedFrame {
                 monitor,
                 frame,
                 pts_us,
-            }) {
-                Ok(()) => {}
-                // Network can't keep up: drop, and restart with a keyframe on
-                // a fresh stream so the viewer never waits on stale data.
-                Err(mpsc::error::TrySendError::Full(_)) => force = true,
-                Err(mpsc::error::TrySendError::Closed(_)) => break,
-            }
+            });
+        } else {
+            // Skipped by the encoder's rate control: try again, or the last
+            // change would stay invisible on a now static screen.
+            pending = true;
         }
     }
     Ok(())

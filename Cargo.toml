@@ -31,5 +31,9 @@ lto = "thin"
 codegen-units = 1
 strip = true
 
+# Stripping proc macros breaks them on recent macOS ("can't find crate").
+[profile.release.build-override]
+strip = false
+
 [profile.dev.package."*"]
 opt-level = 2   # openh264 / scaling are unusably slow unoptimized
